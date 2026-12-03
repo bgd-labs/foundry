@@ -3128,7 +3128,9 @@ impl ConstraintContext {
     /// For a nonzero `x` the quotient is `y` exactly when the product fits in a word: a wrapped
     /// product is less than `x * y`, so its quotient is less than `y`. Each zero check that
     /// [`Self::checked_product_factors`] accepts holds exactly when `x == 0`, so denying it proves
-    /// `x` nonzero. Denying further alternatives of the guard only adds facts.
+    /// `x` nonzero. For an `x` that is a bare `UDiv` or `URem`, this relies on the divisor being
+    /// nonzero, which normalization proved before it dropped the EVM zero-divisor selection.
+    /// Denying further alternatives of the guard only adds facts.
     pub(super) fn wrapping_product_factors(
         &self,
         cx: &mut SymCx,

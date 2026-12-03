@@ -14706,6 +14706,15 @@ contract SymbolicCheckedMulMonotoneTest is Test {
         }
         assert(ok);
     }
+
+    // Only the exact quotient check forces a wrap when denied; `y * p` may still fit here.
+    function checkDeniedDivisionGuard(uint256 y, uint256 p, uint256 n) public pure {
+        vm.assume(p != 0);
+        vm.assume(!(y <= n / p));
+        uint256 c = y * p;
+        c;
+        assert(false);
+    }
 }
 "#,
     );
@@ -14749,6 +14758,7 @@ contract SymbolicCheckedMulMonotoneTest is Test {
             "checkCrossedFactorFits(uint256,uint256,uint256,uint256)",
             "checkUncheckedQuotient(uint256,uint256,uint256)",
             "checkMismatchedZeroCheck(uint256,uint256,uint256)",
+            "checkDeniedDivisionGuard(uint256,uint256,uint256)",
         ] {
             let result = json_test_result(&output, test);
             assert_eq!(

@@ -90,7 +90,8 @@ impl ConstraintContext {
     /// Under that bound the quotient is not truncated, so it is zero exactly when the 512-bit
     /// product is below `d`: its high word is zero and the wrapping `a * b` is that product.
     /// Without the bound a truncated quotient is also zero for `a * b = 2**256 * d`. The zero check
-    /// is kept, as later uses of the quotient need its value.
+    /// is kept, as later uses of the quotient need its value. Keeping it also leaves the result
+    /// equivalent when the zero check is part of its own context.
     pub(super) fn normalize_mul_div_zero_check(
         &self,
         cx: &mut SymCx,

@@ -1074,6 +1074,7 @@ impl PathState {
             // The word names its own representative, a real account such as the default sender,
             // so the state written on it is already where it belongs.
             if account == representative {
+                self.world.settle_guarded_nonce_increments(executor, &word, account)?;
                 self.world.settle_symbolic_address(&word, representative, Some(representative));
                 continue;
             }
@@ -1082,9 +1083,10 @@ impl PathState {
                 None
             } else if !persistent
                 && self.world.is_guarded_against(&word, account)
-                && !self.world.holds_unguarded_state(representative)
+                && !self.world.holds_unguarded_state(&word, representative, account)
             {
-                // The guarded writes, which set balances and storage, reached the account.
+                // The guarded writes, which set balances and storage, and the isolated-call nonce
+                // increments through the word reached the account.
                 None
             } else if self.world.knows_account(executor, account, representative)
                 || self.persistent_accounts.contains(&account)
@@ -1130,6 +1132,7 @@ impl PathState {
                     }
                 }
             }
+            self.world.settle_guarded_nonce_increments(executor, &word, account)?;
             self.world.settle_symbolic_address(&word, representative, to);
             let frame = &mut self.frame;
             for frame_address in [
@@ -2334,6 +2337,19 @@ impl SymbolicPrank {
             .flatten()
             .map(|(_, word)| word)
     }
+
+    /// Returns the caller word the next call or CREATE takes from this prank.
+    pub(crate) fn next_caller_word(&self) -> Option<&SymExpr> {
+        self.next_caller.as_ref().or(self.persistent_caller.as_ref()).map(|(_, word)| word)
+    }
+
+    /// Returns whether `word` is an origin word of this prank.
+    pub(crate) fn has_origin_word(&self, word: &SymExpr) -> bool {
+        [&self.next_origin, &self.persistent_origin]
+            .into_iter()
+            .flatten()
+            .any(|(_, origin)| origin == word)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2408,6 +2424,12 @@ pub(crate) struct SymbolicWorldState {
     /// does not resolve to its representative account, which only stands for it where it names
     /// none of these accounts.
     guarded_symbolic_addresses: HashMap<SymExpr, BTreeMap<Address, bool>>,
+    /// Nonce increments of isolated calls whose caller was a guarded address word: each entry
+    /// counts the increments that land on a known account the guard listed where the word names
+    /// it. The increments themselves went to the word's representative account, which stands for
+    /// the accounts the guard leaves out. A concrete nonce read of a listed account reports
+    /// incomplete, so the operations that need one decide the word first.
+    guarded_nonce_increments: Vec<(SymExpr, Address, u64)>,
     replay_storage_slots: HashMap<Symbol, Vec<SymbolicReplayStorageSlot>>,
     replay_symbolic_storage_keys: HashMap<Symbol, Vec<(Address, SymExpr)>>,
     /// The symbol of the first read of each arbitrary slot at a concrete key. A symbolic key that
@@ -2459,6 +2481,8 @@ impl SymbolicWorldState {
         for address in std::mem::take(&mut self.pending_selfdestructs) {
             self.balances.insert(address, SymExpr::zero(cx));
             self.nonces.insert(address, 0);
+            // The deleted account's nonce no longer depends on what a caller word names.
+            self.guarded_nonce_increments.retain(|(_, account, _)| *account != address);
             self.code_cache.insert(address, SymCode::empty(cx));
             self.written_code.insert(address);
             self.storage.retain(|write| write.address != address);
@@ -2785,6 +2809,17 @@ impl SymbolicWorld {
         }
     }
 
+    /// Returns whether guarding the address word `expr` for `candidates` hides no state written
+    /// through it from them: nothing was written through the word yet, or its guard already
+    /// lists each of them as having received every write.
+    pub(crate) fn guard_covers(&self, expr: &SymExpr, candidates: &[Address]) -> bool {
+        let Some((alias, representative)) = self.alias_entry(expr) else { return true };
+        !self.representative_holds_state(representative)
+            || self.guarded_symbolic_addresses.get(alias).is_some_and(|guarded| {
+                candidates.iter().all(|candidate| guarded.get(candidate) == Some(&true))
+            })
+    }
+
     /// Returns whether the address word `expr` has an alias whose representative account holds
     /// state the world wrote, such as a balance, nonce, code, or storage.
     pub(crate) fn alias_holds_state(&self, expr: &SymExpr) -> bool {
@@ -2840,12 +2875,85 @@ impl SymbolicWorld {
         self.written_code.contains(&address)
     }
 
-    /// Returns whether `address` holds state that guarded writes, which set balances and storage,
-    /// do not make, such as a nonce or code.
-    pub(crate) fn holds_unguarded_state(&self, address: Address) -> bool {
-        self.nonces.contains_key(&address)
-            || self.written_code.contains(&address)
-            || self.arbitrary_storage_accounts.contains_key(&address)
+    /// Returns whether `representative`, the account of the aliased word `expr`, holds state that
+    /// guarded writes, which set balances and storage, do not make, such as code. Its nonce counts
+    /// unless it is exactly the isolated-call increments through the word that also landed on
+    /// `account`, which the word may name.
+    pub(crate) fn holds_unguarded_state(
+        &self,
+        expr: &SymExpr,
+        representative: Address,
+        account: Address,
+    ) -> bool {
+        self.nonces
+            .get(&representative)
+            .is_some_and(|nonce| Some(*nonce) != self.guarded_nonce_increment_count(expr, account))
+            || self.written_code.contains(&representative)
+            || self.arbitrary_storage_accounts.contains_key(&representative)
+    }
+
+    /// Returns how many isolated-call nonce increments through the aliased word `expr` land on
+    /// `account` where the word names it.
+    fn guarded_nonce_increment_count(&self, expr: &SymExpr, account: Address) -> Option<u64> {
+        self.guarded_nonce_increments
+            .iter()
+            .find(|(word, address, _)| word == expr && *address == account)
+            .map(|(_, _, count)| *count)
+    }
+
+    /// Returns whether an isolated-call nonce increment through a guarded caller word may still
+    /// land on some account.
+    pub(crate) fn has_guarded_nonce_increments(&self) -> bool {
+        !self.guarded_nonce_increments.is_empty()
+    }
+
+    /// Returns the aliased words whose isolated-call nonce increments may land on `account`.
+    pub(crate) fn guarded_nonce_increment_words(&self, account: Address) -> Vec<SymExpr> {
+        self.guarded_nonce_increments
+            .iter()
+            .filter(|(_, address, _)| *address == account)
+            .map(|(word, ..)| word.clone())
+            .collect()
+    }
+
+    /// Returns each nonce `account` may hold: the nonce the world holds plus the isolated-call
+    /// increments through any of the guarded caller words that may name it.
+    pub(crate) fn possible_nonces(
+        &self,
+        executor: &ExecutorView<'_>,
+        account: Address,
+    ) -> Result<Vec<u64>, SymbolicError> {
+        let mut nonces = vec![self.stored_nonce(executor, account)?];
+        for (_, address, count) in &self.guarded_nonce_increments {
+            if *address == account {
+                let incremented =
+                    nonces.iter().map(|nonce| nonce.saturating_add(*count)).collect::<Vec<_>>();
+                nonces.extend(incremented);
+                nonces.sort_unstable();
+                nonces.dedup();
+            }
+        }
+        Ok(nonces)
+    }
+
+    /// Ends the isolated-call nonce increments through the aliased word `expr`, which the path
+    /// fixed to `account`: those listed for `account` land on it, the others on no account.
+    pub(crate) fn settle_guarded_nonce_increments(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        expr: &SymExpr,
+        account: Address,
+    ) -> Result<(), SymbolicError> {
+        if !self.guarded_nonce_increments.iter().any(|(word, ..)| word == expr) {
+            return Ok(());
+        }
+        let count = self.guarded_nonce_increment_count(expr, account);
+        Arc::make_mut(&mut self.state).guarded_nonce_increments.retain(|(word, ..)| word != expr);
+        if let Some(count) = count {
+            let nonce = self.stored_nonce(executor, account)?;
+            self.set_nonce(account, nonce.saturating_add(count));
+        }
+        Ok(())
     }
 
     /// Returns every aliased address word with its representative account.
@@ -3022,6 +3130,10 @@ impl SymbolicWorld {
         let Some((alias, _)) = self.alias_entry(expr) else { return };
         let alias = alias.clone();
         let state = Arc::make_mut(&mut self.state);
+        // The nonce increments through the word land on none of them either.
+        state
+            .guarded_nonce_increments
+            .retain(|(word, address, _)| *word != alias || !excluded.contains(address));
         let Some(guarded) = state.guarded_symbolic_addresses.get_mut(&alias) else { return };
         guarded.retain(|address, _| !excluded.contains(address));
         if guarded.is_empty() {
@@ -3466,12 +3578,30 @@ impl SymbolicWorld {
         Ok(())
     }
 
+    /// Returns the nonce of `address`. Reports incomplete while an isolated-call nonce increment
+    /// through a guarded caller word may land on the account; the operations that need the nonce
+    /// concrete decide the word first.
     pub(crate) fn nonce(
         &mut self,
         executor: &ExecutorView<'_>,
         address: Address,
     ) -> Result<u64, SymbolicError> {
+        if self.guarded_nonce_increments.iter().any(|(_, account, _)| *account == address) {
+            return Err(SymbolicError::Unsupported(
+                "nonce of an account a call pranked through a symbolic address may have incremented",
+            ));
+        }
         self.record_state_read(address);
+        self.stored_nonce(executor, address)
+    }
+
+    /// Returns the nonce the world holds for `address`, without the isolated-call increments
+    /// that guarded caller words may land on it.
+    fn stored_nonce(
+        &self,
+        executor: &ExecutorView<'_>,
+        address: Address,
+    ) -> Result<u64, SymbolicError> {
         if self.destroyed_accounts.contains(&address) {
             return Ok(self.nonces.get(&address).copied().unwrap_or_default());
         }
@@ -3485,6 +3615,47 @@ impl SymbolicWorld {
             .map(|account| account.map(|account| account.nonce).unwrap_or_default())
     }
 
+    /// Returns the nonce of `address` as a word: the nonce the world holds plus each
+    /// isolated-call increment through a guarded caller word, where the word names the account.
+    fn nonce_term(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        address: Address,
+    ) -> Result<SymExpr, SymbolicError> {
+        self.record_state_read(address);
+        let nonce = self.stored_nonce(executor, address)?;
+        let mut term = SymExpr::constant(cx, U256::from(nonce));
+        let mut total = 0u64;
+        for (word, account, count) in &self.guarded_nonce_increments {
+            if *account != address {
+                continue;
+            }
+            // The representative account also took the increments made before the guard listed
+            // the account, which then landed on it too where the word names it. Only a
+            // representative nonce that the listed increments make up gives the exact sum, and
+            // only below the saturation the increments stop at.
+            let representative = self.symbolic_address_aliases.get(word);
+            total = total.saturating_add(*count);
+            if representative.and_then(|representative| self.nonces.get(representative))
+                != Some(count)
+                || nonce.checked_add(total).is_none()
+            {
+                return Err(SymbolicError::Unsupported(
+                    "nonce of an account a call pranked through a symbolic address may have \
+                     incremented before the run knew it",
+                ));
+            }
+            let names = word.clone().address_operand(cx);
+            let names = SymBoolExpr::eq_word_const(cx, &names, address_word(address));
+            let count = SymExpr::constant(cx, U256::from(*count));
+            let zero = SymExpr::zero(cx);
+            let increment = SymExpr::ite(cx, names, count, zero);
+            term = SymExpr::binop(cx, SymBinOp::Add, term, increment);
+        }
+        Ok(term)
+    }
+
     pub(crate) fn nonce_word(
         &mut self,
         cx: &mut SymCx,
@@ -3496,10 +3667,7 @@ impl SymbolicWorld {
             executor,
             address_expr,
             |world, address| world.nonces.contains_key(&address),
-            |world, cx, address| {
-                let nonce = world.nonce(executor, address)?;
-                Ok(SymExpr::constant(cx, U256::from(nonce)))
-            },
+            |world, cx, address| world.nonce_term(cx, executor, address),
         )
     }
 
@@ -3512,13 +3680,53 @@ impl SymbolicWorld {
         }
     }
 
+    /// Increments the nonce of `address`. Increments commute, so one that a guarded caller word
+    /// may also land on the account stays pending.
     pub(crate) fn increment_nonce(
         &mut self,
         executor: &ExecutorView<'_>,
         address: Address,
     ) -> Result<(), SymbolicError> {
-        let nonce = self.nonce(executor, address)?;
+        self.record_state_read(address);
+        let nonce = self.stored_nonce(executor, address)?;
         self.set_nonce(address, nonce.saturating_add(1));
+        Ok(())
+    }
+
+    /// Increments the nonce of `caller`, the account an isolated call runs as, which the word
+    /// `caller_word` names. The representative account of a guarded word stands only for the
+    /// accounts the guard leaves out, so the increment also lands on each other account the guard
+    /// lists, where the word names it. Precompiles stay out: like other state written through the
+    /// word, the increment shows through the word but not through a precompile's own address.
+    pub(crate) fn increment_caller_nonce(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        caller: Address,
+        caller_word: &SymExpr,
+    ) -> Result<(), SymbolicError> {
+        self.increment_nonce(executor, caller)?;
+        let Some((alias, representative)) = self.alias_entry(caller_word) else { return Ok(()) };
+        let Some(guarded) = self.guarded_symbolic_addresses.get(alias) else { return Ok(()) };
+        if representative != caller {
+            return Ok(());
+        }
+        let alias = alias.clone();
+        let accounts = guarded
+            .keys()
+            .copied()
+            .filter(|address| !is_precompile_for_spec(*address, executor.spec_id))
+            .collect::<Vec<_>>();
+        let state = Arc::make_mut(&mut self.state);
+        for account in accounts {
+            match state
+                .guarded_nonce_increments
+                .iter_mut()
+                .find(|(word, address, _)| *word == alias && *address == account)
+            {
+                Some((_, _, count)) => *count += 1,
+                None => state.guarded_nonce_increments.push((alias.clone(), account, 1)),
+            }
+        }
         Ok(())
     }
 
@@ -3653,12 +3861,20 @@ impl SymbolicWorld {
         let code = self.extcode(cx, executor, address)?;
         let bytes = code.read_byte_exprs(cx, 0, code.len());
         let hash = keccak_word(cx, bytes);
-        if !code.is_empty() || self.nonce(executor, address)? != 0 {
+        if !code.is_empty() {
+            return Ok(hash);
+        }
+        let nonce = self.nonce_term(cx, executor, address)?;
+        if nonce.as_const().is_some_and(|nonce| !nonce.is_zero()) {
             return Ok(hash);
         }
         // EIP-161: without code or a nonce, the account exists only while it has a balance.
         let balance = self.balance_word_for_address(cx, executor, address)?;
-        let empty = SymBoolExpr::eq_word_const(cx, &balance, U256::ZERO);
+        let mut empty = SymBoolExpr::eq_word_const(cx, &balance, U256::ZERO);
+        if nonce.as_const().is_none() {
+            let no_nonce = SymBoolExpr::eq_word_const(cx, &nonce, U256::ZERO);
+            empty = SymBoolExpr::and(cx, vec![no_nonce, empty]);
+        }
         let zero = SymExpr::zero(cx);
         Ok(SymExpr::ite(cx, empty, zero, hash))
     }

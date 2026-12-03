@@ -706,16 +706,19 @@ impl SymbolicExecutor {
     /// it reverts. `vm.resetNonce`, `vm.makePersistent`, and
     /// `vm.revokePersistent` fork the same way, since they would otherwise write an empty
     /// representative account. A call or `vm.deployCode` that a prank applies to forks a free
-    /// sender and origin over the known accounts, and a call to a word another cheatcode aliased
-    /// forks it over the precompiles. `vm.deal` and the rest of a `vm.store` write each account
-    /// under a guard instead. A word written that way is decided only once a call targets it, a
-    /// pranked call takes it as caller or origin, or a cheatcode other than these writes and
-    /// their reads takes it.
+    /// origin over the known accounts, and so does a free sender, except for `deferred_caller`.
+    /// A call to a word another cheatcode aliased forks it over the precompiles. `vm.deal` and the
+    /// rest of a `vm.store` write each account under a guard instead. A word written that way is
+    /// decided only once a call targets it, a pranked call that may send value takes it as caller
+    /// or origin, or a cheatcode other than these writes and their reads takes it. The nonce
+    /// cheatcodes and `vm.deployCode` also decide each caller word whose isolated-call nonce
+    /// increments may land on the account whose nonce they read, against that account alone.
     pub(super) fn free_address_write_targets(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &PathState,
         kind: CallKind,
+        deferred_caller: Option<&SymExpr>,
     ) -> Result<Vec<(SymExpr, Vec<Address>)>, SymbolicError> {
         let Ok(target) = state.stack.peek(1) else { return Ok(Vec::new()) };
         let to = target.as_const().map(word_to_address);
@@ -729,7 +732,12 @@ impl SymbolicExecutor {
                 if to.is_none() {
                     words = self.guarded_words(state, target, words);
                 }
-                let pranked = state.prank.words().cloned().collect::<Vec<_>>();
+                let pranked = state
+                    .prank
+                    .words()
+                    .filter(|word| Some(*word) != deferred_caller)
+                    .cloned()
+                    .collect::<Vec<_>>();
                 words = self.known_guarded_words(executor, state, &pranked, words);
                 // An alias without code, guarded or not, stands for an empty account, which a
                 // precompile nothing touched yet differs from only once a call runs it. An
@@ -744,7 +752,7 @@ impl SymbolicExecutor {
                         words.push((target.clone(), active_precompile_addresses(executor.spec_id)));
                     }
                 }
-                return Ok(self.pranked_words(executor, state, words));
+                return Ok(self.pranked_words(executor, state, words, deferred_caller));
             }
         };
         let (Ok(in_offset), Ok(in_size)) =
@@ -837,22 +845,53 @@ impl SymbolicExecutor {
                 for index in 0..first_scanned {
                     let word = read_abi_word_arg(&mut self.cx, memory, args_offset, index)?;
                     let address = word.clone().address_operand(&mut self.cx);
-                    if state.constrained_word(&mut self.cx, &address).is_none() {
-                        let candidates =
-                            state.world.concrete_alias_candidates_with_precompiles(executor);
-                        words.push((word, candidates));
+                    match state.constrained_word(&mut self.cx, &address) {
+                        None => {
+                            let candidates =
+                                state.world.concrete_alias_candidates_with_precompiles(executor);
+                            words.push((word, candidates));
+                        }
+                        // The nonce cheatcodes read the nonce they replace.
+                        Some(value)
+                            if [
+                                setNonceCall::SELECTOR,
+                                setNonceUnsafeCall::SELECTOR,
+                                resetNonceCall::SELECTOR,
+                            ]
+                            .contains(&selector) =>
+                        {
+                            words =
+                                self.nonce_increment_words(state, word_to_address(value), words);
+                        }
+                        Some(_) => {}
                     }
                 }
             }
-            // `vm.deployCode` creates as the pranked sender.
+            // `vm.deployCode` creates as the pranked sender, from its nonce.
             if [deployCode_0Call::SELECTOR, deployCode_1Call::SELECTOR].contains(&selector) {
-                words = self.pranked_words(executor, state, words);
+                words = self.pranked_words(executor, state, words, None);
+                if let Some(creator) = self.next_caller_account(state) {
+                    words = self.creation_nonce_words(executor, state, creator, words)?;
+                }
             }
             // These take their other arguments as symbolic words, so a guarded word there, such
-            // as a storage slot hashed from it, needs no decision.
+            // as a storage slot hashed from it, needs no decision. A prank only records its
+            // sender and origin words, which the call or CREATE it applies to decides.
             if store
-                || [dealCall::SELECTOR, loadCall::SELECTOR, getNonce_0Call::SELECTOR]
-                    .contains(&selector)
+                || [
+                    dealCall::SELECTOR,
+                    loadCall::SELECTOR,
+                    getNonce_0Call::SELECTOR,
+                    prank_0Call::SELECTOR,
+                    prank_1Call::SELECTOR,
+                    prank_2Call::SELECTOR,
+                    prank_3Call::SELECTOR,
+                    startPrank_0Call::SELECTOR,
+                    startPrank_1Call::SELECTOR,
+                    startPrank_2Call::SELECTOR,
+                    startPrank_3Call::SELECTOR,
+                ]
+                .contains(&selector)
             {
                 return Ok(words);
             }
@@ -915,17 +954,19 @@ impl SymbolicExecutor {
     }
 
     /// Adds to `words` the pranked caller and origin words the path does not fix, with the known
-    /// accounts they may name. `vm.prank` leaves them free, so the call or CREATE the prank
-    /// applies to forks them over the accounts known then, including ones the run learned after
-    /// the prank.
+    /// accounts they may name, except for `deferred_caller`. `vm.prank` leaves them free, so the
+    /// call or CREATE the prank applies to forks them over the accounts known then, including ones
+    /// the run learned after the prank.
     pub(super) fn pranked_words(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &PathState,
         mut words: Vec<(SymExpr, Vec<Address>)>,
+        deferred_caller: Option<&SymExpr>,
     ) -> Vec<(SymExpr, Vec<Address>)> {
         for word in state.prank.words() {
-            if state.constrained_word(&mut self.cx, word).is_some() {
+            if Some(word) == deferred_caller || state.constrained_word(&mut self.cx, word).is_some()
+            {
                 continue;
             }
             let candidates = state.world.concrete_alias_candidates(executor);
@@ -939,6 +980,113 @@ impl SymbolicExecutor {
             }
         }
         words
+    }
+
+    /// Returns the pranked caller word of the CALL or STATICCALL on top of the stack when the
+    /// call need not decide it, which it then guards for the known accounts it may name.
+    ///
+    /// A call that sends no value writes only one thing to its caller's account: the nonce an
+    /// isolated call increments. That increment lands on each known account the word may name
+    /// under the condition that it names it, as `vm.deal` writes, so the word stays free. Reads
+    /// through it see the account it names, a call to it forks over those accounts, and an
+    /// operation that needs a concrete nonce first decides it against the account it reads. A
+    /// call that may send value, a pranked origin, a CREATE, and `vm.deployCode` still fork
+    /// the word over the known accounts.
+    pub(super) fn defer_pranked_caller(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+        kind: CallKind,
+    ) -> Option<SymExpr> {
+        let value = match kind {
+            CallKind::Call => state.stack.peek(2).ok()?.as_const(),
+            CallKind::StaticCall => Some(U256::ZERO),
+            CallKind::DelegateCall | CallKind::CallCode => None,
+        };
+        let target = state.stack.peek(1).ok()?.as_const().map(word_to_address);
+        // A prank does not apply to a cheatcode call.
+        if value != Some(U256::ZERO)
+            || matches!(target, Some(CHEATCODE_ADDRESS | SYMBOLIC_VM_COMPAT_ADDRESS))
+        {
+            return None;
+        }
+        let word = state.prank.next_caller_word()?.clone();
+        if state.prank.has_origin_word(&word)
+            || state.constrained_word(&mut self.cx, &word).is_some()
+        {
+            return None;
+        }
+        let address = word.clone().address_operand(&mut self.cx);
+        let candidates = state
+            .world
+            .concrete_alias_candidates(executor)
+            .into_iter()
+            .filter(|candidate| {
+                let eq =
+                    SymBoolExpr::eq_word_const(&mut self.cx, &address, address_word(*candidate));
+                let neq = eq.not(&mut self.cx);
+                !state.constraints.contains(&neq)
+            })
+            .collect::<Vec<_>>();
+        // An account the guard does not list yet, such as one deployed after `vm.deal` wrote
+        // through the word, would not see that write, so the call still forks the word.
+        if !state.world.guard_covers(&word, &candidates) {
+            return None;
+        }
+        state.world.symbolic_address_slot(word.clone());
+        state.world.guard_symbolic_address(&word, &candidates, false);
+        Some(word)
+    }
+
+    /// Returns the account the next call or CREATE runs as: the pranked caller once the path
+    /// fixes it, or this frame's account without a prank.
+    pub(super) fn next_caller_account(&mut self, state: &PathState) -> Option<Address> {
+        match state.prank.next_caller_word() {
+            Some(word) => state.constrained_word(&mut self.cx, word).map(word_to_address),
+            None => Some(state.address),
+        }
+    }
+
+    /// Adds to `words` each caller word whose isolated-call nonce increments may land on
+    /// `account`, to decide against that account alone before an operation reads its nonce.
+    pub(super) fn nonce_increment_words(
+        &self,
+        state: &PathState,
+        account: Address,
+        mut words: Vec<(SymExpr, Vec<Address>)>,
+    ) -> Vec<(SymExpr, Vec<Address>)> {
+        for word in state.world.guarded_nonce_increment_words(account) {
+            match words.iter_mut().find(|(known, _)| *known == word) {
+                Some((_, candidates)) => {
+                    if !candidates.contains(&account) {
+                        candidates.push(account);
+                        candidates.sort_unstable();
+                    }
+                }
+                None => words.push((word, vec![account])),
+            }
+        }
+        words
+    }
+
+    /// Adds to `words` each caller word whose isolated-call nonce increments may land on
+    /// `creator`, from whose nonce a CREATE or `vm.deployCode` derives the address, or on an
+    /// account it may create at, whose nonce it checks for a collision.
+    pub(super) fn creation_nonce_words(
+        &self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        creator: Address,
+        mut words: Vec<(SymExpr, Vec<Address>)>,
+    ) -> Result<Vec<(SymExpr, Vec<Address>)>, SymbolicError> {
+        if !state.world.has_guarded_nonce_increments() {
+            return Ok(words);
+        }
+        words = self.nonce_increment_words(state, creator, words);
+        for nonce in state.world.possible_nonces(executor, creator)? {
+            words = self.nonce_increment_words(state, creator.create(nonce), words);
+        }
+        Ok(words)
     }
 
     /// Guards each of `words` for the candidates a fork is about to decide.

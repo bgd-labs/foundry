@@ -14,13 +14,30 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::ExceptionalHalt);
         }
 
-        // A free pranked creator and origin first fork over the accounts the run knows now.
-        let pranked_words = self.pranked_words(executor, state, Vec::new());
-        if !pranked_words.is_empty() {
-            self.guard_free_address_words(state, &pranked_words);
+        // A free pranked creator and origin first fork over the accounts the run knows now. Then
+        // each caller word whose isolated-call nonce increments may land on the creator, whose
+        // nonce derives a CREATE address, or on the address the create may land on, whose nonce
+        // it checks for a collision, is decided against that account.
+        let mut words = self.pranked_words(executor, state, Vec::new(), None);
+        if state.world.has_guarded_nonce_increments()
+            && let Some(creator) = self.next_caller_account(state)
+        {
+            words = match kind {
+                CreateKind::Create => self.creation_nonce_words(executor, state, creator, words)?,
+                CreateKind::Create2 => {
+                    let words = self.nonce_increment_words(state, creator, words);
+                    match self.constant_create2_address(executor, state, creator) {
+                        Some(created) => self.nonce_increment_words(state, created, words),
+                        None => words,
+                    }
+                }
+            };
+        }
+        if !words.is_empty() {
+            self.guard_free_address_words(state, &words);
             let pre_create_state = state.clone();
             let create_pc = state.pc.saturating_sub(1);
-            for (word, candidates) in &pranked_words {
+            for (word, candidates) in &words {
                 if self.branch_free_address_write_if_needed(
                     executor,
                     state,
@@ -342,6 +359,28 @@ impl SymbolicExecutor {
         };
         state.stack.push(SymExpr::zero(&mut self.cx))?;
         Ok(())
+    }
+
+    /// Returns the address the CREATE2 on top of the stack creates at, when its salt, initcode
+    /// offset, size, and initcode are constant.
+    fn constant_create2_address(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        creator: Address,
+    ) -> Option<Address> {
+        let offset = state.constrained_usize(&mut self.cx, state.stack.peek(1).ok()?)?;
+        let size = state.constrained_usize(&mut self.cx, state.stack.peek(2).ok()?)?;
+        let salt = state.constrained_word(&mut self.cx, state.stack.peek(3).ok()?)?;
+        if size > executor.max_initcode_size {
+            return None;
+        }
+        let initcode = state
+            .memory
+            .read_bytes(&mut self.cx, offset, size)
+            .concrete_bytes(&mut self.cx, "symbolic CREATE2 initcode")
+            .ok()?;
+        Some(creator.create2_from_code(salt.to_be_bytes::<32>(), &initcode))
     }
 }
 

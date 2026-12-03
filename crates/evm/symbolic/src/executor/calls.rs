@@ -12,7 +12,9 @@ impl SymbolicExecutor {
         used_paths: usize,
         kind: CallKind,
     ) -> Result<StepOutcome, SymbolicError> {
-        let free_write_targets = self.free_address_write_targets(executor, state, kind)?;
+        let deferred_caller = self.defer_pranked_caller(executor, state, kind);
+        let free_write_targets =
+            self.free_address_write_targets(executor, state, kind, deferred_caller.as_ref())?;
         self.guard_free_address_words(state, &free_write_targets);
         let pre_call_state = (!state.function_mocks.is_empty()
             || !free_write_targets.is_empty()
@@ -1285,9 +1287,11 @@ impl SymbolicExecutor {
             to
         };
         if matches!(kind, CallKind::Call | CallKind::CallCode) {
-            let call_caller = call_context.as_ref().expect("value calls have a call context").0;
+            let (call_caller, call_caller_word, _) =
+                call_context.as_ref().expect("value calls have a call context");
+            let call_caller = *call_caller;
             if isolated && !self.has_call_mock(state, code_address, &value, &call_input)? {
-                state.world.increment_nonce(executor, call_caller)?;
+                state.world.increment_caller_nonce(executor, call_caller, call_caller_word)?;
             }
             if let Some(outcome) = self.prepare_value_transfer(
                 executor,
@@ -2008,9 +2012,10 @@ impl SymbolicExecutor {
             if matches!(kind, CallKind::DelegateCall) && branch.prank.has_active() {
                 return Err(SymbolicError::Unsupported("symbolic prank delegatecall"));
             }
-            let (call_caller, _, _) = branch.prank_for_next_call(&mut self.cx, executor);
+            let (call_caller, call_caller_word, _) =
+                branch.prank_for_next_call(&mut self.cx, executor);
             if matches!(kind, CallKind::Call) && branch.starts_isolated_transaction(executor) {
-                branch.world.increment_nonce(executor, call_caller)?;
+                branch.world.increment_caller_nonce(executor, call_caller, &call_caller_word)?;
             }
             let mut outcome = None;
             if branch.at_call_depth_limit() {

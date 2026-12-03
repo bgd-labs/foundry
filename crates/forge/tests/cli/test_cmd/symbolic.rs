@@ -8457,12 +8457,13 @@ contract SymbolicSqrt {
 // Lending checks cross-multiply `debt * BPS <= collateral * ltv`, and an `ltv` of at most `BPS`
 // then bounds the debt by the collateral. A rate limit `x <= m * d` bounds the quotient `x / d` by
 // `m` for a nonzero `d`, even when the product wraps, and also `x` rounded up: OpenZeppelin's
-// `ceilDiv` in v4 and v5, `(x + d - 1) / d`, and `(x + (d - 1)) / d`, which the optimizer folds for
-// a constant `d`. So an Aave-style vault that burns `ceilDiv(assets * RAY, index)` scaled tokens
-// lets an owner withdraw what the balance is worth. A revert only prunes the path, so the vault
-// checks call it at a low level and assert success. Conversely, Synthetix's `notifyRewardAmount`
-// checks `rewardRate <= balance / duration`, which bounds `rewardRate * duration` by the balance,
-// but not with a larger numerator, a smaller divisor, or another rate in the guard.
+// `ceilDiv` in v4 and v5, Solmate's and Solady's `x / d + (x % d != 0)`, `(x + d - 1) / d`, and
+// `(x + (d - 1)) / d`, which the optimizer folds for a constant `d`. So an Aave-style vault that
+// burns `ceilDiv(assets * RAY, index)` scaled tokens lets an owner withdraw what the balance is
+// worth. A revert only prunes the path, so the vault checks call it at a low level and assert
+// success. Conversely, Synthetix's `notifyRewardAmount` checks `rewardRate <= balance / duration`,
+// which bounds `rewardRate * duration` by the balance, but not with a larger numerator, a smaller
+// divisor, or another rate in the guard.
 #[forgetest_init]
 fn symbolic_proves_scaled_order(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_scaled_order");
@@ -8639,6 +8640,13 @@ contract SymbolicScaledOrder {
         assert(CeilMath.ceilDivV5(x, d) <= m);
     }
 
+    function checkModCeilWithinWrappingBound(uint256 x, uint256 m, uint256 d) public pure {
+        unchecked {
+            require(x <= m * d);
+        }
+        assert(CeilMath.divUp(x, d) <= m);
+    }
+
     function checkCeilSumWithinWrappingBound(uint256 x, uint256 m, uint256 d) public pure {
         require(d != 0);
         unchecked {
@@ -8667,6 +8675,20 @@ contract SymbolicScaledOrder {
             require(x <= m * d);
         }
         assert(CeilMath.ceilDivV5(x, d) < m);
+    }
+
+    // The remainder of another value does not round `x` up.
+    function checkModCeilOfOtherRemainder(uint256 x, uint256 y, uint256 m, uint256 d)
+        public
+        pure
+    {
+        require(d != 0);
+        uint256 up;
+        unchecked {
+            require(x <= m * d);
+            up = x / d + CeilSafeCast.toUint(y % d != 0);
+        }
+        assert(up <= m);
     }
 
     function checkCeilBoundByOtherDivisor(uint256 x, uint128 m, uint128 d, uint128 e)
@@ -8750,6 +8772,13 @@ library CeilMath {
             return CeilSafeCast.toUint(a > 0) * ((a - 1) / b + 1);
         }
     }
+
+    function divUp(uint256 a, uint256 b) internal pure returns (uint256 c) {
+        assembly ("memory-safe") {
+            if iszero(b) { revert(0, 0) }
+            c := add(gt(mod(a, b), 0), div(a, b))
+        }
+    }
 }
 
 contract ScaledVault {
@@ -8830,6 +8859,7 @@ contract SymbolicScaledOrderVault is Test {
             "checkRewardRateWithLeftover(uint256,uint256,uint64,uint256,uint64)",
             "checkCeilWithinWrappingBound(uint256,uint256,uint256)",
             "checkCeilV5WithinWrappingBound(uint256,uint256,uint256)",
+            "checkModCeilWithinWrappingBound(uint256,uint256,uint256)",
             "checkCeilSumWithinWrappingBound(uint256,uint256,uint256)",
             "checkBiasedCeilWithinWrappingBound(uint256,uint256,uint256)",
             "checkCeilSumWithinWadBound(uint256,uint256)",
@@ -8850,6 +8880,7 @@ contract SymbolicScaledOrderVault is Test {
             "checkRewardRateWithSmallerDivisor(uint256,uint256,uint256)",
             "checkOtherRateWithinBalance(uint256,uint256,uint256,uint256)",
             "checkCeilStrictlyBelowScaledBound(uint256,uint256,uint256)",
+            "checkModCeilOfOtherRemainder(uint256,uint256,uint256,uint256)",
             "checkCeilBoundByOtherDivisor(uint256,uint128,uint128,uint128)",
             "checkCeilWithinLargerMultiple(uint256,uint128,uint128)",
             "checkUnselectedCeilOfZero(uint256,uint256,uint256)",

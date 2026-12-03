@@ -37,6 +37,7 @@ evm2.workspace = true
 eyre.workspace = true
 itertools.workspace = true
 parking_lot.workspace = true
+path-slash.workspace = true
 proptest.workspace = true
 rand.workspace = true
 serde.workspace = true

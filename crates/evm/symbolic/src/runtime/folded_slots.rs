@@ -8,14 +8,14 @@
 //! preimage. Before a run, the mapping roots in the storage layout of each deployed contract are
 //! hashed with every candidate key: the source literals, the addresses of the backend's accounts,
 //! and the contract's `PUSH` immediates. The nested level of a nested mapping is a product over
-//! the literals and immediates, so it is searched only when the run accesses a large constant slot
-//! that the contract's code pushes, or compares a mapping entry rooted at one, as
-//! `values[7][9][id]` is at the folded `values[7][9]`, with a write two levels deeper, and only the
-//! match is recorded. A registered preimage is a real one, so this adds no unsoundness; constants
-//! that no candidate produces, such as ERC-1967 and ERC-7201 roots, stay fixed slots. The EIP-1967
-//! proxy slots are never searched, and each contract skips its own ERC-7201 namespace members. An
-//! explicit Solidity layout base can be chosen to coincide with a folded mapping entry and must
-//! still be searched.
+//! the literals of the sources that the contract and the test import and the immediates, so it is
+//! searched only when the run accesses a large constant slot that the contract's code pushes, or
+//! compares a mapping entry rooted at one, as `values[7][9][id]` is at the folded `values[7][9]`,
+//! with a write two levels deeper, and only the match is recorded. A registered preimage is a real
+//! one, so this adds no unsoundness; constants that no candidate produces, such as ERC-1967 and
+//! ERC-7201 roots, stay fixed slots. The EIP-1967 proxy slots are never searched, and each contract
+//! skips its own ERC-7201 namespace members. An explicit Solidity layout base can be chosen to
+//! coincide with a folded mapping entry and must still be searched.
 
 use super::*;
 use foundry_common::{
@@ -23,7 +23,11 @@ use foundry_common::{
     namespaced_storage::unscoped_type_id,
     slot_identifier::{ENCODING_INPLACE, ENCODING_MAPPING},
 };
-use foundry_compilers::artifacts::{Storage, StorageLayout, StorageType};
+use foundry_compilers::{
+    ArtifactId,
+    artifacts::{Storage, StorageLayout, StorageType},
+};
+use foundry_evm::fuzz::strategies::LiteralsDictionary;
 
 const MAX_NESTED_MAPPING_HASHES: usize = 1 << 18;
 
@@ -56,6 +60,8 @@ pub(crate) struct FoldedSlots {
 
 struct FoldedContract {
     layout: Arc<StorageLayout>,
+    /// Candidate keys of the nested search: the literals of the sources the contract and the test
+    /// import, and the contract's `PUSH` immediates.
     keys: Vec<U256>,
     constants: HashSet<U256>,
     /// Fixed storage slots occupied by ERC-7201 namespace members.
@@ -65,41 +71,65 @@ struct FoldedContract {
 impl FoldedSlots {
     /// Records the first-level mapping slots of every deployed contract with a known storage
     /// layout and keeps the layouts and candidate keys for the nested level.
+    ///
+    /// The first level takes the literals of every collected source: `setUp` may key an entry by a
+    /// literal of any source the test harness uses. A folded nested slot only has keys that the
+    /// compiler saw as constants, in the sources the contract imports, and a hand-written one most
+    /// likely takes its keys from the test, so the nested search takes the literals of those two
+    /// import closures. Its cost grows with the square of the keys, and the literals of unrelated
+    /// sources must not change a verdict.
     pub(crate) fn register(
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
+        test: Address,
         deadline: Option<Instant>,
     ) -> Self {
         let mut folded = Self::default();
         let Some(known_contracts) = executor.known_contracts else { return folded };
-        let literals = executor
-            .literals
-            .map(|literals| {
-                literals
-                    .get()
-                    .words
-                    .values()
-                    .flatten()
-                    .map(|word| (*word).into())
-                    .collect::<HashSet<U256>>()
+        let maps = executor.literals.map(LiteralsDictionary::get);
+        let literals = maps
+            .map(|maps| {
+                maps.words.values().flatten().map(|word| (*word).into()).collect::<HashSet<U256>>()
             })
             .unwrap_or_default();
+        // An artifact's source is relative to the project root and slash-separated, as the
+        // literal maps key their sources.
+        let closure_words = |id: &ArtifactId| maps?.closure_words(&id.source.to_string_lossy());
+        let test_words = executor
+            .backend
+            .basic(test)
+            .ok()
+            .flatten()
+            .and_then(|account| account.code)
+            .and_then(|code| {
+                known_contracts.find_by_deployed_code_exact(code.original_byte_slice())
+            })
+            .and_then(|(id, _)| closure_words(id));
         for &address in &executor.account_addresses {
             if let Ok(Some(account)) = executor.backend.basic(address)
                 && let Some(code) = &account.code
                 && !code.is_empty()
-                && let Some((_, contract)) =
+                && let Some((id, contract)) =
                     known_contracts.find_by_deployed_code_exact(code.original_byte_slice())
                 && let Some(layout) = &contract.storage_layout
             {
                 let constants = push_immediates(code.original_byte_slice()).collect::<HashSet<_>>();
-                let mut keys = literals.clone();
+                let mut keys = match (&test_words, closure_words(id)) {
+                    (Some(test_words), Some(words)) => test_words
+                        .iter()
+                        .chain(&words)
+                        .map(|&word| word.into())
+                        .collect::<HashSet<U256>>(),
+                    // Without the sources, keep every literal.
+                    _ => literals.clone(),
+                };
                 keys.extend(constants.iter().copied());
                 let mut keys = keys.into_iter().collect::<Vec<_>>();
                 keys.sort_unstable();
                 // `setUp` often keys entries by deployed accounts, such as the test contract. A
                 // folded nested slot only has constant keys, so the nested search skips them.
-                let mut first_level_keys = keys.clone();
+                let mut first_level_keys = literals.iter().copied().collect::<Vec<_>>();
+                first_level_keys.extend(constants.iter().copied());
                 first_level_keys.extend(
                     executor.account_addresses.iter().map(|&address| address_word(address)),
                 );

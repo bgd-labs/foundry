@@ -5,6 +5,7 @@ use alloy_primitives::{
 };
 use foundry_common::Analysis;
 use foundry_compilers::ProjectPathsConfig;
+use path_slash::PathExt;
 use solar::{
     ast::{
         self,
@@ -15,6 +16,7 @@ use solar::{
 };
 use std::{
     cell::RefCell,
+    collections::HashSet,
     ops::ControlFlow,
     sync::{Arc, OnceLock},
 };
@@ -83,6 +85,37 @@ pub struct LiteralMaps {
     pub words: HashMap<DynSolType, B256IndexSet>,
     pub strings: IndexSet<String>,
     pub bytes: IndexSet<Bytes>,
+    /// The distinct words of each collected source, of any type, keyed by the source path relative
+    /// to the project root and slash-separated, as an artifact's source.
+    pub source_words: HashMap<String, B256IndexSet>,
+    /// The sources each parsed source imports, keyed as `source_words`, for every parsed source,
+    /// including those whose literals are not collected.
+    pub imports: HashMap<String, Vec<String>>,
+}
+
+impl LiteralMaps {
+    /// Returns the distinct words of `source` and of every source it imports, transitively, or
+    /// `None` when `source` was not parsed.
+    pub fn closure_words(&self, source: &str) -> Option<B256IndexSet> {
+        if !self.imports.contains_key(source) {
+            return None;
+        }
+        let mut words = B256IndexSet::default();
+        let mut visited = HashSet::new();
+        let mut pending = vec![source];
+        while let Some(source) = pending.pop() {
+            if !visited.insert(source) {
+                continue;
+            }
+            if let Some(source_words) = self.source_words.get(source) {
+                words.extend(source_words.iter().copied());
+            }
+            if let Some(imports) = self.imports.get(source) {
+                pending.extend(imports.iter().map(String::as_str));
+            }
+        }
+        Some(words)
+    }
 }
 
 /// Maps Solidity enum definitions to their variant counts, used to constrain fuzzed enum inputs
@@ -174,6 +207,8 @@ pub struct LiteralsCollector {
     max_values: usize,
     total_values: usize,
     output: LiteralMaps,
+    /// The distinct words of the source being visited.
+    source_words: B256IndexSet,
     /// Memoizes [`Self::eval`] results by expression span so overlapping subtrees are folded once.
     eval_cache: RefCell<HashMap<Span, Option<Num>>>,
 }
@@ -189,8 +224,29 @@ impl LiteralsCollector {
         max_values: usize,
     ) -> LiteralMaps {
         analysis.enter(|compiler| {
+            let sources = compiler.sources();
+            let source_key = |name: &FileName| match name {
+                FileName::Real(path) => Some(
+                    paths_config
+                        .and_then(|paths| path.strip_prefix(&paths.root).ok())
+                        .unwrap_or(path)
+                        .to_slash_lossy()
+                        .into_owned(),
+                ),
+                _ => None,
+            };
             let mut literals_collector = Self::new(max_values);
-            for source in compiler.sources().iter() {
+            for source in sources.iter() {
+                if let Some(key) = source_key(&source.file.name) {
+                    let imports = source
+                        .imports
+                        .iter()
+                        .filter_map(|&(_, id)| source_key(&sources.get(id)?.file.name))
+                        .collect();
+                    literals_collector.output.imports.insert(key, imports);
+                }
+            }
+            for source in sources.iter() {
                 // Ignore scripts, and libs
                 if let Some(paths) = paths_config
                     && let FileName::Real(source_path) = &source.file.name
@@ -199,9 +255,17 @@ impl LiteralsCollector {
                     continue;
                 }
 
-                if let Some(ast) = &source.ast
-                    && literals_collector.visit_source_unit(ast).is_break()
+                let stop = source
+                    .ast
+                    .as_ref()
+                    .is_some_and(|ast| literals_collector.visit_source_unit(ast).is_break());
+                let words = std::mem::take(&mut literals_collector.source_words);
+                if let Some(key) = source_key(&source.file.name)
+                    && !words.is_empty()
                 {
+                    literals_collector.output.source_words.insert(key, words);
+                }
+                if stop {
                     break;
                 }
             }
@@ -212,10 +276,11 @@ impl LiteralsCollector {
 
     /// Inserts a single word value under the given type, respecting the value limit.
     fn insert_word(&mut self, ty: DynSolType, word: B256) {
-        if self.total_values < self.max_values
-            && self.output.words.entry(ty).or_default().insert(word)
-        {
-            self.total_values += 1;
+        if self.total_values < self.max_values {
+            self.source_words.insert(word);
+            if self.output.words.entry(ty).or_default().insert(word) {
+                self.total_values += 1;
+            }
         }
     }
 

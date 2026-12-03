@@ -6713,6 +6713,7 @@ dependencies = [
  "foundry-evm-traces",
  "itertools 0.15.0",
  "parking_lot 0.12.5",
+ "path-slash",
  "proptest",
  "rand 0.9.5",
  "serde",

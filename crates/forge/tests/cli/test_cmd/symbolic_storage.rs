@@ -1147,7 +1147,8 @@ contract SymbolicCustomLayout {
 
 // The members of an ERC-7201 namespace are fixed slots the storage layout declares, so accessing
 // them skips the nested folded-mapping search. With a nested mapping in the namespace and many
-// source literals, the search would exhaust its budget and leave every run incomplete.
+// literals in an imported source, the search would exhaust its budget and leave every run
+// incomplete.
 #[forgetest_init]
 fn symbolic_erc7201_member_slot_skips_folded_mapping_search(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_erc7201_member_slot_skips_folded_mapping_search");
@@ -1170,6 +1171,7 @@ LITERALS        return 0;
         "SymbolicNamespacedToken.t.sol",
         r#"
 import "forge-std/Test.sol";
+import "../src/Literals.sol";
 
 contract NamespacedToken {
     /// @custom:storage-location erc7201:example.storage.ERC20
@@ -1281,7 +1283,8 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 // Every call through an EIP-1967 proxy reads the implementation slot, and a UUPS implementation
 // pushes it, so the slot is a large constant of a contract with a nested mapping. It is
 // `keccak256(label) - 1`, never a folded nested mapping entry, so it skips the search. With many
-// source literals, the search would exhaust its budget and leave every run incomplete.
+// literals in an imported source, the search would exhaust its budget and leave every run
+// incomplete.
 #[forgetest_init]
 fn symbolic_eip1967_slot_skips_folded_mapping_search(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_eip1967_slot_skips_folded_mapping_search");
@@ -1304,6 +1307,7 @@ LITERALS        return 0;
         "SymbolicProxiedToken.t.sol",
         r#"
 import "forge-std/Test.sol";
+import "../src/Literals.sol";
 
 // bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1)
 bytes32 constant IMPLEMENTATION_SLOT = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
@@ -1378,6 +1382,256 @@ contract SymbolicProxiedToken is Test {
 Ran 1 test for test/SymbolicProxiedToken.t.sol:SymbolicProxiedToken
 [PASS] checkTransferKeepsOthers(address,address,address,uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// The nested folded-mapping search takes its candidate keys from the sources the searched contract
+// and the test import, so many literals in an unrelated source do not exhaust its budget. The vault
+// keeps its owner in an ERC-7201 namespace that the test reads with `vm.load`, so the test
+// contract pushes the namespace slot, and its ghost mapping is nested two levels; the token reads
+// its pause flag at a namespaced slot that its layout does not declare, next to a two-level
+// mapping.
+#[forgetest_init]
+fn symbolic_unrelated_literals_keep_folded_mapping_search_complete(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_unrelated_literals_keep_folded_mapping_search_complete");
+
+    prj.update_config(|config| config.optimizer = Some(true));
+    let literals = (1..=600u64)
+        .map(|i| format!("        if (i == {}) return {};\n", i * 7919, i * 104729))
+        .collect::<String>();
+    prj.add_source(
+        "Literals.sol",
+        &r#"
+contract Literals {
+    function pick(uint256 i) external pure returns (uint256) {
+LITERALS        return 0;
+    }
+}
+"#
+        .replace("LITERALS", &literals),
+    );
+    prj.add_test(
+        "SymbolicUnrelatedLiterals.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract NamespacedVault {
+    /// @custom:storage-location erc7201:example.storage.Vault
+    struct VaultStorage {
+        address owner;
+        uint256 cap;
+    }
+
+    // keccak256(abi.encode(uint256(keccak256("example.storage.Vault")) - 1)) & ~bytes32(uint256(0xff))
+    bytes32 private constant VAULT_STORAGE_LOCATION =
+        0x63a53815bfe44493ce6b602e02e6290b640027f8562f45263d0368a4174da300;
+
+    error Unauthorized(address caller);
+
+    constructor(address owner_) {
+        _vault().owner = owner_;
+    }
+
+    function setCap(uint256 newCap) external {
+        VaultStorage storage $ = _vault();
+        if (msg.sender != $.owner) revert Unauthorized(msg.sender);
+        $.cap = newCap;
+    }
+
+    function _vault() private pure returns (VaultStorage storage $) {
+        assembly {
+            $.slot := VAULT_STORAGE_LOCATION
+        }
+    }
+}
+
+contract PausableToken {
+    // keccak256(abi.encode(uint256(keccak256("example.storage.Pausable")) - 1)) & ~bytes32(uint256(0xff))
+    bytes32 private constant PAUSABLE_SLOT =
+        0xa3e3b4ec4185921ab97fb0b63fa723611427d58b84e74934d38363487f2cd600;
+
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    error Paused();
+
+    function paused() public view returns (bool p) {
+        assembly {
+            p := sload(PAUSABLE_SLOT)
+        }
+    }
+
+    function transfer(address to, uint256 amount) external {
+        if (paused()) revert Paused();
+        balanceOf[msg.sender] -= amount;
+        unchecked {
+            balanceOf[to] += amount;
+        }
+    }
+}
+
+contract SymbolicUnrelatedLiterals is Test {
+    bytes32 internal constant VAULT_STORAGE_LOCATION =
+        0x63a53815bfe44493ce6b602e02e6290b640027f8562f45263d0368a4174da300;
+
+    NamespacedVault vault;
+    PausableToken token;
+    mapping(address => mapping(address => uint256)) ghostAllowance;
+
+    function setUp() public {
+        vault = new NamespacedVault(address(this));
+        token = new PausableToken();
+        vm.setArbitraryStorage(address(vault));
+        vm.setArbitraryStorage(address(token));
+    }
+
+    function proveSetCapRevertsUnauthorized(address caller, uint256 newCap) public {
+        address owner = address(uint160(uint256(vm.load(address(vault), VAULT_STORAGE_LOCATION))));
+        vm.assume(caller != owner);
+        vm.prank(caller);
+        vm.expectRevert(abi.encodeWithSelector(NamespacedVault.Unauthorized.selector, caller));
+        vault.setCap(newCap);
+    }
+
+    function proveTransferRevertsPaused(address from, address to, uint256 amount) public {
+        vm.assume(token.paused());
+        vm.prank(from);
+        vm.expectRevert(abi.encodeWithSelector(PausableToken.Paused.selector));
+        token.transfer(to, amount);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicUnrelatedLiterals",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicUnrelatedLiterals.t.sol:SymbolicUnrelatedLiterals
+[PASS] proveSetCapRevertsUnauthorized(address,uint256) ([METRICS])
+[PASS] proveTransferRevertsPaused(address,address,uint256) ([METRICS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A slot constant written out by hand can be a nested mapping entry whose keys are literals of the
+// test or of a source the contract imports, not of the contract's own source. The nested search
+// covers both import closures, so a write through symbolic keys still reaches the entry.
+// `setUp` keys a first-level entry by a literal of a helper only the test imports, and a read
+// through a symbolic key still selects it; with zero-initialized storage, missing that entry would
+// prove every balance zero.
+#[forgetest_init]
+fn symbolic_folded_mapping_keys_cover_imported_sources(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_folded_mapping_keys_cover_imported_sources");
+
+    prj.update_config(|config| config.optimizer = Some(true));
+    prj.add_source(
+        "Keys.sol",
+        r#"
+address constant IMPORTED_KEY = address(0xCAFE);
+uint256 constant IMPORTED_ID = 9;
+"#,
+    );
+    prj.add_source(
+        "HardcodedSlots.sol",
+        r#"
+import "./Keys.sol";
+
+contract HardcodedSlots {
+    mapping(address => mapping(uint256 => uint256)) nested;
+
+    // `nested[address(0xBEEF)][7]`, computed off-chain.
+    bytes32 private constant TEST_KEYED_ENTRY =
+        0x1a0ebbd6d00dd0986c7e42c0f7ce5c7b7a22144a7967df5809164cb74b42adf6;
+    // `nested[IMPORTED_KEY][IMPORTED_ID]`, computed off-chain.
+    bytes32 private constant IMPORT_KEYED_ENTRY =
+        0x77016789893ef3e5fb180c2213ad1ffe99a6521b8065ab5ad2806fc117d2207f;
+
+    function write(address who, uint256 id) external {
+        nested[who][id] = 3;
+    }
+
+    function readTestKeyed() external view returns (uint256 value) {
+        assembly {
+            value := sload(TEST_KEYED_ENTRY)
+        }
+    }
+
+    function readImportKeyed() external view returns (uint256 value) {
+        assembly {
+            value := sload(IMPORT_KEYED_ENTRY)
+        }
+    }
+}
+
+contract Ledger {
+    mapping(address => uint256) public balanceOf;
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "helpers/Holders.sol",
+        r#"
+address constant HOLDER = address(0xB0B);
+"#,
+    );
+    prj.add_test(
+        "SymbolicImportedKeys.t.sol",
+        r#"
+import {HardcodedSlots, Ledger} from "../src/HardcodedSlots.sol";
+import {HOLDER} from "./helpers/Holders.sol";
+
+contract SymbolicImportedKeys {
+    address constant TEST_KEY = address(0xBEEF);
+    uint256 constant TEST_ID = 7;
+
+    HardcodedSlots slots;
+    Ledger ledger;
+
+    function setUp() public {
+        slots = new HardcodedSlots();
+        ledger = new Ledger();
+        ledger.mint(HOLDER, 100);
+    }
+
+    function checkTestKeyedEntryAliases(address who, uint256 id) public {
+        slots.write(who, id);
+        assert(slots.readTestKeyed() == 0);
+    }
+
+    function checkImportKeyedEntryAliases(address who, uint256 id) public {
+        slots.write(who, id);
+        assert(slots.readImportKeyed() == 0);
+    }
+
+    /// forge-config: default.symbolic.storage_layout = "zero_init"
+    function checkSetUpEntryIsSelected(address who) public view {
+        assert(ledger.balanceOf(who) == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicImportedKeys"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicImportedKeys.t.sol:SymbolicImportedKeys
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000cafE, 9]] checkImportKeyedEntryAliases(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x0000000000000000000000000000000000000B0b]] checkSetUpEntryIsSelected(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF, 7]] checkTestKeyedEntryAliases(address,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
@@ -2431,7 +2685,7 @@ Suite result: FAILED. 4 passed; 5 failed; 0 skipped; [ELAPSED]
 // A constant mapping root is only searched when it is compared with a written key under another
 // root, only in variables that nest a mapping three levels deep, and ERC-7201 namespace roots are
 // skipped, so high pushed bases in contracts with two-level mappings, namespaces, or unused
-// three-level mappings do not exhaust the nested folded-slot budget even with many project
+// three-level mappings do not exhaust the nested folded-slot budget even with many imported
 // literals. A folded root that the search does not reach within its own budget, such as
 // `values[62837400007][62837400009]` behind every pair of the many candidate keys, reports
 // incomplete instead of a fixed slot that a write through `values[k1][k2]` never reaches.
@@ -2456,6 +2710,8 @@ LITERALS        return 0;
     prj.add_test(
         "SymbolicBudgetSafeMappingRoots.t.sol",
         r#"
+import "../src/ManyLiterals.sol";
+
 contract TwoLevelAndDiamond {
     mapping(uint256 => mapping(uint256 => uint256)) allowances;
     bytes32 private constant DIAMOND_SLOT =
@@ -2660,6 +2916,8 @@ LITERALS        return 0;
     prj.add_test(
         "SymbolicRootSearchBudget.t.sol",
         r#"
+import "../src/ManyLiterals.sol";
+
 contract ThreeLevelAndDiamond {
     mapping(uint256 => mapping(uint256 => mapping(uint256 => uint256))) values;
     bytes32 private constant DIAMOND_SLOT = keccak256("diamond.standard.diamond.storage");

@@ -109,7 +109,12 @@ impl SymbolicExecutor {
         );
         initial_state.apply_executor_env(&mut self.cx, &input.executor)?;
         initial_state.world.set_storage_layout(self.config.storage_layout);
-        self.folded_slots = FoldedSlots::register(&mut self.cx, &input.executor, self.deadline);
+        self.folded_slots = FoldedSlots::register(
+            &mut self.cx,
+            &input.executor,
+            input.invariant_address,
+            self.deadline,
+        );
 
         let calldatas = SymbolicCalldata::variants_with_prefix(
             &input.target.function,

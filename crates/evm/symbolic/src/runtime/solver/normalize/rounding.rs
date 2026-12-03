@@ -163,9 +163,10 @@ impl ConstraintContext {
     /// `a + (c - a) * t / d` is at most `c`, and a decay `c - (c - a) * t / d` is at least `a`,
     /// once `a <= c` and the quotient is at most `c - a`.
     /// A weighted average `(p * u + q * v) / k` with `u + v <= k` is at most a bound on `p` and
-    /// `q`. Another conjunct's `x <= m * d` gives `x / d <= m` for a nonzero `d`. A virtual-share
-    /// conversion `x * (a + 1) / (b + k)` is at most `a` once `x <= b`, the constant `k` is at
-    /// least 1, and `b + k` cannot wrap.
+    /// `q`. Another conjunct's `x <= m * d` gives `x / d <= m` for a nonzero `d`, and so does `x`
+    /// rounded up as `(x - 1) / d + 1`, `(x + d - 1) / d` or `(x + e) / d` with `e < d`. A
+    /// virtual-share conversion `x * (a + 1) / (b + k)` is at most `a` once `x <= b`, the constant
+    /// `k` is at least 1, and `b + k` cannot wrap.
     /// The next multiple of a nonzero `d` after `n` is above `n`, and at most `d` above it, once
     /// `n + d` cannot wrap.
     /// A remainder `x % (s + 1)` is at most `s`, so `a + x % (c - a + 1)` is at most `c` once
@@ -616,12 +617,15 @@ impl ConstraintContext {
         })
     }
 
-    /// Returns whether another conjunct asserts `x <= m * d` for `small = x / d`, `large = m`,
-    /// and a nonzero `d`, as in a rate limit. `x` is at most the wrapped product, which is at
-    /// most `m * d` over the integers, so `x / d <= m`. `x / 0` is all ones, so `d != 0`. The
-    /// bound is only non-strict, so it is tried after every other order proof in both
-    /// directions, and not inside the recursive order search, where it could end the search
-    /// before a strict proof.
+    /// Returns whether another conjunct asserts `x <= m * d` for `large = m`, a nonzero `d`, and
+    /// `small` the quotient `x / d` or `x` rounded up, as in a rate limit or a scaled balance. `x`
+    /// is at most the wrapped product, which is at most `m * d` over the integers, so
+    /// `ceil(x / d) <= m`. The ceiling may be OpenZeppelin's `(x - 1) / d + 1` for a nonzero `x`
+    /// or with zero selected for a zero `x`, `(x + d - 1) / d`, or `(x + e) / d` with `e < d`, as
+    /// the optimizer folds a constant `d - 1`; a wrapped sum only shrinks the dividend. `x / 0` is
+    /// all ones, so `d != 0`. The bound is only non-strict, so it is tried after every other order
+    /// proof in both directions, and not inside the recursive order search, where it could end
+    /// the search before a strict proof.
     fn asserts_quotient_bound(
         &self,
         small: &SymExpr,
@@ -629,11 +633,43 @@ impl ConstraintContext {
         intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
         remaining: &mut usize,
     ) -> bool {
-        let Some((dividend, divisor)) = small.udiv_operands() else { return false };
-        self.asserted_upper_bounds(dividend).iter().any(|bound| {
-            matches!(bound.kind(), SymExprKind::BinOp(SymBinOp::Mul, a, b)
-                if (a == large && b == divisor) || (a == divisor && b == large))
-        }) && self.interval_cached(divisor, intervals, remaining).is_some_and(|d| !d.min.is_zero())
+        let bounded = |x: &SymExpr, d: &SymExpr| {
+            self.asserted_upper_bounds(x).iter().any(|bound| {
+                matches!(bound.kind(), SymExprKind::BinOp(SymBinOp::Mul, a, b)
+                    if (a == large && b == d) || (a == d && b == large))
+            })
+        };
+        let (divisor, nonzero) = if let Some((x, d)) = ceil_div_operands(small) {
+            // `(x - 1) / d + 1` is the ceiling only for a nonzero `x`, unless it selects zero.
+            let selected = matches!(small.kind(), SymExprKind::Ite(..));
+            (bounded(x, d).then_some(d), (!selected).then_some(x))
+        } else if let Some((dividend, d)) = small.udiv_operands() {
+            let below_divisor = |bias: &SymExpr,
+                                 intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
+                                 remaining: &mut usize| {
+                matches!(bias.kind(), SymExprKind::BinOp(SymBinOp::Sub, value, one)
+                    if value == d && one.as_const() == Some(U256::ONE))
+                    || self
+                        .interval_cached(bias, intervals, remaining)
+                        .zip(self.interval_cached(d, intervals, remaining))
+                        .is_some_and(|(bias, d)| bias.max < d.min)
+            };
+            let rounded = bounded(dividend, d)
+                || ceil_sum_operands(small).is_some_and(|(x, _)| bounded(x, d))
+                || matches!(dividend.kind(), SymExprKind::BinOp(SymBinOp::Add, a, b)
+                if [(a, b), (b, a)].into_iter().any(|(x, bias)| {
+                    bounded(x, d) && below_divisor(bias, intervals, remaining)
+                }));
+            (rounded.then_some(d), None)
+        } else {
+            (None, None)
+        };
+        let Some(divisor) = divisor else { return false };
+        let mut positive = |expr: &SymExpr| {
+            self.interval_cached(expr, intervals, remaining)
+                .is_some_and(|range| !range.min.is_zero())
+        };
+        positive(divisor) && nonzero.is_none_or(positive)
     }
 
     /// Returns `w` for the shares `w * a / k` and `w * b / k` of a nonzero `k` once `a + b <= k`,

@@ -8664,6 +8664,345 @@ contract SymbolicScaledOrder {
     }
 }
 
+// The rate-limit bound `x <= m * d` also bounds `x` rounded up by `d`: OpenZeppelin's
+// `(x - 1) / d + 1` for a nonzero `x` or with zero selected, `(x + d - 1) / d`, and
+// `(x + e) / d` with `e < d`, as the optimizer folds a constant `d - 1`. An Aave-style vault burns
+// `ceilDiv(assets * RAY, index)` scaled tokens on withdraw, so an owner whose balance is worth the
+// assets can always withdraw them. A revert of a direct call only prunes the path, so the vault
+// checks also call it at a low level and assert success. The bound must not cover a floor
+// hypothesis, a strict conclusion, another numerator, divisor, multiplier or selector, an
+// unselected zero, a zero divisor, a bias of a whole divisor, or the reverse direction.
+#[forgetest_init]
+fn symbolic_proves_ceil_within_scaled_bound(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_ceil_within_scaled_bound");
+    prj.add_test(
+        "SymbolicCeilBound.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+library CeilSafeCast {
+    function toUint(bool b) internal pure returns (uint256 u) {
+        assembly ("memory-safe") {
+            u := iszero(iszero(b))
+        }
+    }
+}
+
+library CeilMath {
+    function ceilDiv(uint256 a, uint256 b) internal pure returns (uint256) {
+        return a == 0 ? 0 : (a - 1) / b + 1;
+    }
+
+    function ceilDivV5(uint256 a, uint256 b) internal pure returns (uint256) {
+        if (b == 0) revert();
+        unchecked {
+            return CeilSafeCast.toUint(a > 0) * ((a - 1) / b + 1);
+        }
+    }
+}
+
+contract SymbolicCeilBound {
+    uint256 internal constant WAD = 1e18;
+
+    function checkCeilWithinScaledBound(uint256 x, uint128 m, uint128 d) public pure {
+        require(d != 0);
+        require(x <= uint256(m) * d);
+        assert(CeilMath.ceilDiv(x, d) <= m);
+    }
+
+    function checkCeilWithinWrappingBound(uint256 x, uint256 m, uint256 d) public pure {
+        require(d != 0);
+        unchecked {
+            require(x <= m * d);
+        }
+        assert(CeilMath.ceilDiv(x, d) <= m);
+    }
+
+    function checkCeilV5WithinWrappingBound(uint256 x, uint256 m, uint256 d) public pure {
+        unchecked {
+            require(x <= m * d);
+        }
+        assert(CeilMath.ceilDivV5(x, d) <= m);
+    }
+
+    function checkWrappedCeilSumWithinScaledBound(uint256 x, uint256 m, uint256 d) public pure {
+        require(d != 0);
+        unchecked {
+            require(x <= m * d);
+            assert((x + d - 1) / d <= m);
+        }
+    }
+
+    function checkBiasedCeilWithinScaledBound(uint256 x, uint256 m, uint256 d) public pure {
+        require(d != 0);
+        unchecked {
+            require(x <= m * d);
+            assert((x + (d - 1)) / d <= m);
+        }
+    }
+
+    function checkCeilSumWithinWadBound(uint256 x, uint256 m) public pure {
+        unchecked {
+            require(x <= m * WAD);
+            assert((x + WAD - 1) / WAD <= m);
+        }
+    }
+
+    function checkCeilWithinChainedBound(uint256 x, uint256 y, uint256 m, uint256 d) public pure {
+        require(d != 0);
+        require(x <= y);
+        unchecked {
+            require(y <= m * d);
+        }
+        assert(CeilMath.ceilDiv(x, d) <= m);
+    }
+
+    // The floor fits, but the ceiling is one above it.
+    function checkCeilWithinFloorBound(uint256 x, uint256 m, uint256 d) public pure {
+        require(d != 0);
+        require(x / d <= m);
+        assert(CeilMath.ceilDiv(x, d) <= m);
+    }
+
+    function checkCeilStrictlyBelowScaledBound(uint256 x, uint128 m, uint128 d) public pure {
+        require(d != 0);
+        require(x <= uint256(m) * d);
+        assert(CeilMath.ceilDiv(x, d) < m);
+    }
+
+    function checkCeilOfLargerNumerator(uint256 x, uint128 m, uint128 d) public pure {
+        require(d != 0);
+        require(x <= uint256(m) * d);
+        assert(CeilMath.ceilDiv(x + 1, d) <= m);
+    }
+
+    function checkCeilBoundByOtherDivisor(uint256 x, uint128 m, uint128 d, uint128 e)
+        public
+        pure
+    {
+        require(d != 0);
+        require(x <= uint256(m) * e);
+        assert(CeilMath.ceilDiv(x, d) <= m);
+    }
+
+    function checkCeilWithinLargerMultiple(uint256 x, uint128 m, uint128 d) public pure {
+        require(d != 0);
+        require(x <= (uint256(m) + 1) * d);
+        assert(CeilMath.ceilDiv(x, d) <= m);
+    }
+
+    // Without the zero selector, `(0 - 1) / d + 1` is large.
+    function checkUnselectedCeilOfZero(uint256 x, uint256 m, uint256 d) public pure {
+        require(d != 0);
+        unchecked {
+            require(x <= m * d);
+            assert((x - 1) / d + 1 <= m);
+        }
+    }
+
+    function checkCeilSelectedByOtherValue(uint256 x, uint256 c, uint256 m, uint256 d)
+        public
+        pure
+    {
+        require(d != 0);
+        uint256 up;
+        unchecked {
+            require(x <= m * d);
+            up = CeilSafeCast.toUint(c > 0) * ((x - 1) / d + 1);
+        }
+        assert(up <= m);
+    }
+
+    // A zero divisor makes the quotient zero, so the unselected form is one.
+    function checkCeilByZeroDivisor(uint256 x, uint256 m, uint256 d) public pure {
+        uint256 up;
+        unchecked {
+            require(x <= m * d);
+        }
+        assembly {
+            up := add(div(sub(x, 1), d), 1)
+        }
+        assert(up <= m);
+    }
+
+    function checkNextQuotientWithinScaledBound(uint256 x, uint256 m, uint256 d) public pure {
+        require(d != 0);
+        unchecked {
+            require(x <= m * d);
+            assert((x + d) / d <= m);
+        }
+    }
+
+    function checkNextQuotientWithinWadBound(uint256 x, uint256 m) public pure {
+        unchecked {
+            require(x <= m * WAD);
+            assert((x + WAD) / WAD <= m);
+        }
+    }
+
+    function checkBiasOfOtherDivisor(uint256 x, uint256 m, uint128 d, uint128 e) public pure {
+        require(d != 0 && e != 0);
+        unchecked {
+            require(x <= m * d);
+            assert((x + (uint256(e) - 1)) / d <= m);
+        }
+    }
+
+    // The reverse bound needs a product that does not wrap.
+    function checkWrappedMultipleCoversNumerator(uint256 x, uint256 m, uint256 d) public pure {
+        require(d != 0);
+        require(CeilMath.ceilDiv(x, d) <= m);
+        unchecked {
+            assert(x <= m * d);
+        }
+    }
+}
+
+contract ScaledVault {
+    error InsufficientBalance(uint256 balance, uint256 needed);
+
+    uint256 internal constant RAY = 1e27;
+
+    uint256 public liquidityIndex;
+    mapping(address => uint256) public scaledBalanceOf;
+
+    function withdraw(uint256 assets) external returns (uint256 scaled) {
+        scaled = CeilMath.ceilDiv(assets * RAY, liquidityIndex);
+        uint256 balance = scaledBalanceOf[msg.sender];
+        if (scaled > balance) revert InsufficientBalance(balance, scaled);
+        scaledBalanceOf[msg.sender] = balance - scaled;
+    }
+}
+
+contract SymbolicCeilVault is Test {
+    ScaledVault vault;
+
+    function setUp() public {
+        vault = new ScaledVault();
+        vm.setArbitraryStorage(address(vault));
+    }
+
+    function tryMul(uint256 a, uint256 b) internal pure returns (bool, uint256) {
+        unchecked {
+            if (a == 0) return (true, 0);
+            uint256 c = a * b;
+            if (c / a != b) return (false, 0);
+            return (true, c);
+        }
+    }
+
+    function prove_withdraw_affordable(address owner, uint256 assets) external {
+        uint256 index = vault.liquidityIndex();
+        vm.assume(index != 0);
+        vm.assume(assets <= type(uint256).max / 1e27);
+        uint256 balance = vault.scaledBalanceOf(owner);
+        (bool fits, uint256 worth) = tryMul(balance, index);
+        vm.assume(fits && worth >= assets * 1e27);
+
+        vm.prank(owner);
+        uint256 scaled = vault.withdraw(assets);
+        assert(scaled <= balance);
+    }
+
+    function check_withdraw_never_reverts(address owner, uint256 assets) external {
+        uint256 index = vault.liquidityIndex();
+        vm.assume(index != 0);
+        vm.assume(assets <= type(uint256).max / 1e27);
+        uint256 balance = vault.scaledBalanceOf(owner);
+        (bool fits, uint256 worth) = tryMul(balance, index);
+        vm.assume(fits && worth >= assets * 1e27);
+
+        vm.prank(owner);
+        (bool ok,) = address(vault).call(abi.encodeCall(vault.withdraw, (assets)));
+        assert(ok);
+    }
+
+    // Only the floor is affordable.
+    function check_withdraw_floor_assumed_never_reverts(address owner, uint256 assets) external {
+        uint256 index = vault.liquidityIndex();
+        vm.assume(index != 0);
+        vm.assume(assets <= type(uint256).max / 1e27);
+        uint256 balance = vault.scaledBalanceOf(owner);
+        vm.assume(balance >= assets * 1e27 / index);
+
+        vm.prank(owner);
+        (bool ok,) = address(vault).call(abi.encodeCall(vault.withdraw, (assets)));
+        assert(ok);
+    }
+
+    function check_withdraw_one_short_never_reverts(address owner, uint256 assets) external {
+        uint256 index = vault.liquidityIndex();
+        vm.assume(index != 0);
+        vm.assume(assets != 0 && assets <= type(uint256).max / 1e27);
+        uint256 balance = vault.scaledBalanceOf(owner);
+        (bool fits, uint256 worth) = tryMul(balance, index);
+        vm.assume(fits && worth >= assets * 1e27 - 1);
+
+        vm.prank(owner);
+        (bool ok,) = address(vault).call(abi.encodeCall(vault.withdraw, (assets)));
+        assert(ok);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicCeil"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+
+        for signature in [
+            "prove_withdraw_affordable(address,uint256)",
+            "check_withdraw_never_reverts(address,uint256)",
+            "checkCeilWithinScaledBound(uint256,uint128,uint128)",
+            "checkCeilWithinWrappingBound(uint256,uint256,uint256)",
+            "checkCeilV5WithinWrappingBound(uint256,uint256,uint256)",
+            "checkWrappedCeilSumWithinScaledBound(uint256,uint256,uint256)",
+            "checkBiasedCeilWithinScaledBound(uint256,uint256,uint256)",
+            "checkCeilSumWithinWadBound(uint256,uint256)",
+            "checkCeilWithinChainedBound(uint256,uint256,uint256,uint256)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "optimized={optimized}: {signature}"
+            );
+        }
+
+        for signature in [
+            "check_withdraw_floor_assumed_never_reverts(address,uint256)",
+            "check_withdraw_one_short_never_reverts(address,uint256)",
+            "checkCeilWithinFloorBound(uint256,uint256,uint256)",
+            "checkCeilStrictlyBelowScaledBound(uint256,uint128,uint128)",
+            "checkCeilOfLargerNumerator(uint256,uint128,uint128)",
+            "checkCeilBoundByOtherDivisor(uint256,uint128,uint128,uint128)",
+            "checkCeilWithinLargerMultiple(uint256,uint128,uint128)",
+            "checkUnselectedCeilOfZero(uint256,uint256,uint256)",
+            "checkCeilSelectedByOtherValue(uint256,uint256,uint256,uint256)",
+            "checkCeilByZeroDivisor(uint256,uint256,uint256)",
+            "checkNextQuotientWithinScaledBound(uint256,uint256,uint256)",
+            "checkNextQuotientWithinWadBound(uint256,uint256)",
+            "checkBiasOfOtherDivisor(uint256,uint256,uint128,uint128)",
+            "checkWrappedMultipleCoversNumerator(uint256,uint256,uint256)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "optimized={optimized}: {signature}"
+            );
+        }
+    }
+}
+
 // OpenZeppelin's `Math.ceilDiv` rounds up as `(a - 1) / b + 1` for a nonzero `a`, with a ternary
 // in v4 and a selector multiply in v5.
 #[forgetest_init]

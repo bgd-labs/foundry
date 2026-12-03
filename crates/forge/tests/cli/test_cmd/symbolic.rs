@@ -15283,6 +15283,190 @@ contract SymbolicQuotientMulTest {
     }
 }
 
+// A fee charged on a share capped at `gross * BPS / (BPS + feeBps)` cannot overflow its checked
+// multiply, also when the cap holds through a chain of comparisons. A floor, another rate's
+// divisor, twice the share, a wrapping divisor or a signed product can still overflow.
+#[forgetest_init]
+fn symbolic_proves_checked_mul_of_capped_quotient(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_checked_mul_of_capped_quotient");
+
+    prj.add_test(
+        "SymbolicCappedQuotientMul.t.sol",
+        r#"
+contract SymbolicCappedQuotientMulTest {
+    uint256 internal constant BPS = 10_000;
+    uint256 internal constant LIMIT = type(uint256).max / BPS;
+
+    function cappedFee(uint256 gross, uint256 cap, uint16 feeBps) external pure returns (uint256) {
+        uint256 share = gross * BPS / (BPS + feeBps);
+        if (share >= cap) share = cap;
+        return share * feeBps / BPS;
+    }
+
+    function chainedFee(uint256 gross, uint256 cap, uint256 limit, uint16 feeBps)
+        external
+        pure
+        returns (uint256)
+    {
+        uint256 share = gross * BPS / (BPS + feeBps);
+        require(cap <= limit && limit < share);
+        return cap * feeBps / BPS;
+    }
+
+    function flooredFee(uint256 gross, uint256 floor, uint16 feeBps)
+        external
+        pure
+        returns (uint256)
+    {
+        uint256 share = gross * BPS / (BPS + feeBps);
+        if (share <= floor) share = floor;
+        return share * feeBps / BPS;
+    }
+
+    function otherRateFee(uint256 gross, uint256 cap, uint16 feeBps, uint16 otherBps)
+        external
+        pure
+        returns (uint256)
+    {
+        uint256 share = gross * BPS / (BPS + otherBps);
+        if (share >= cap) share = cap;
+        return share * feeBps / BPS;
+    }
+
+    function doubledCapFee(uint256 gross, uint256 cap, uint16 feeBps)
+        external
+        pure
+        returns (uint256)
+    {
+        uint256 share = gross * BPS / (BPS + feeBps);
+        require(cap <= 2 * share);
+        return cap * feeBps / BPS;
+    }
+
+    function wrappingDivisorFee(uint256 gross, uint256 cap, uint256 feeBps)
+        external
+        pure
+        returns (uint256)
+    {
+        uint256 divisor;
+        unchecked {
+            divisor = BPS + feeBps;
+        }
+        require(divisor != 0);
+        uint256 share = gross * BPS / divisor;
+        if (share >= cap) share = cap;
+        return share * feeBps / BPS;
+    }
+
+    function signedFee(uint256 gross, uint256 cap, uint16 feeBps) external pure returns (int256) {
+        uint256 share = gross / (uint256(feeBps) + 1);
+        if (share >= cap) share = cap;
+        return int256(share) * int256(uint256(feeBps));
+    }
+
+    // The fee is charged on at most `gross * BPS / (BPS + feeBps)`, so its product is at most
+    // `gross * BPS`.
+    function checkCappedFee(uint256 gross, uint256 cap, uint16 feeBps) public view {
+        if (gross > LIMIT) return;
+        (bool ok,) = address(this).staticcall(abi.encodeCall(this.cappedFee, (gross, cap, feeBps)));
+        assert(ok);
+    }
+
+    // The bound also holds through a chain of comparisons.
+    function checkChainedFee(uint256 gross, uint256 cap, uint256 limit, uint16 feeBps) public view {
+        if (gross > LIMIT) return;
+        (bool ok, bytes memory data) =
+            address(this).staticcall(abi.encodeCall(this.chainedFee, (gross, cap, limit, feeBps)));
+        assert(ok || data.length == 0);
+    }
+
+    // A floor leaves the charged amount unbounded.
+    function checkFlooredFee(uint256 gross, uint256 floor, uint16 feeBps) public view {
+        if (gross > LIMIT) return;
+        (bool ok,) =
+            address(this).staticcall(abi.encodeCall(this.flooredFee, (gross, floor, feeBps)));
+        assert(ok);
+    }
+
+    // The fee is not related to the other rate's divisor.
+    function checkOtherRateFee(uint256 gross, uint256 cap, uint16 feeBps, uint16 otherBps)
+        public
+        view
+    {
+        if (gross > LIMIT) return;
+        (bool ok,) = address(this).staticcall(
+            abi.encodeCall(this.otherRateFee, (gross, cap, feeBps, otherBps))
+        );
+        assert(ok);
+    }
+
+    // Twice the share can exceed the dividend.
+    function checkDoubledCapFee(uint256 gross, uint256 cap, uint16 feeBps) public view {
+        if (gross > LIMIT) return;
+        (bool ok, bytes memory data) =
+            address(this).staticcall(abi.encodeCall(this.doubledCapFee, (gross, cap, feeBps)));
+        assert(ok || data.length == 0);
+    }
+
+    // A wrapped divisor can be smaller than the fee.
+    function checkWrappingDivisorFee(uint256 gross, uint256 cap, uint256 feeBps) public view {
+        if (gross > LIMIT) return;
+        (bool ok, bytes memory data) =
+            address(this).staticcall(abi.encodeCall(this.wrappingDivisorFee, (gross, cap, feeBps)));
+        assert(ok || data.length == 0);
+    }
+
+    // The product fits a word, but not a signed one.
+    function checkSignedFee(uint256 gross, uint256 cap, uint16 feeBps) public view {
+        (bool ok,) = address(this).staticcall(abi.encodeCall(this.signedFee, (gross, cap, feeBps)));
+        assert(ok);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicCappedQuotientMul"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkCappedFee(uint256,uint256,uint16)",
+            "checkChainedFee(uint256,uint256,uint256,uint16)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in [
+            "checkFlooredFee(uint256,uint256,uint16)",
+            "checkOtherRateFee(uint256,uint256,uint16,uint16)",
+            "checkDoubledCapFee(uint256,uint256,uint16)",
+            "checkWrappingDivisorFee(uint256,uint256,uint256)",
+            "checkSignedFee(uint256,uint256,uint16)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
+
 #[forgetest_init]
 fn symbolic_proves_bounded_complement_comparisons(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_bounded_complement_comparisons");

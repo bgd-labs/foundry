@@ -1,6 +1,7 @@
 //! Constraint and expression normalization for solver queries.
 
 use super::*;
+use std::iter;
 
 mod mul_div;
 mod polynomial;
@@ -3300,13 +3301,16 @@ impl ConstraintContext {
         intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
         remaining: &mut usize,
     ) -> bool {
-        // `(a / d) * k <= a` once `k <= d`, so it never wraps. Likewise `(n / d + 1) * d <= n + d`,
-        // so the next multiple of `d` never wraps once `n + d` does not. A zero `d` wraps
-        // `n / d + 1` to zero, so the product is zero.
+        // `(a / d) * k <= a` once `k <= d`, so it never wraps, and neither does `x * k` for an
+        // `x` that another conjunct asserts is at most `a / d`, as for a fee charged on a capped
+        // share. Likewise `(n / d + 1) * d <= n + d`, so the next multiple of `d` never wraps
+        // once `n + d` does not. A zero `d` wraps `n / d + 1` to zero, so the product is zero.
         if self.has_non_wrapping_product(left, right)
-            || [(left, right), (right, left)].into_iter().any(|(quotient, factor)| {
-                quotient.udiv_operands().is_some_and(|(_, divisor)| {
-                    self.factor_within_divisor(factor, divisor, intervals, remaining)
+            || [(left, right), (right, left)].into_iter().any(|(value, factor)| {
+                iter::once(value).chain(self.asserted_upper_bounds(value)).any(|quotient| {
+                    quotient.udiv_operands().is_some_and(|(_, divisor)| {
+                        self.factor_within_divisor(factor, divisor, intervals, remaining)
+                    })
                 })
             })
             || [(left, right), (right, left)].into_iter().any(|(successor, factor)| {

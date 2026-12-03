@@ -8,14 +8,18 @@
 //! preimage. Before a run, the mapping roots in the storage layout of each deployed contract are
 //! hashed with every candidate key: the source literals, the addresses of the backend's accounts,
 //! and the contract's `PUSH` immediates. The nested level of a nested mapping is a product over
-//! the literals of the sources that the contract and the test import and the immediates, so it is
-//! searched only when the run accesses a large constant slot that the contract's code pushes, or
-//! compares a mapping entry rooted at one, as `values[7][9][id]` is at the folded `values[7][9]`,
-//! with a write two levels deeper, and only the match is recorded. A registered preimage is a real
-//! one, so this adds no unsoundness; constants that no candidate produces, such as ERC-1967 and
-//! ERC-7201 roots, stay fixed slots. The EIP-1967 proxy slots are never searched, and each contract
-//! skips its own ERC-7201 namespace members. An explicit Solidity layout base can be chosen to
-//! coincide with a folded mapping entry and must still be searched.
+//! candidate keys, so it is searched only when the run accesses a large constant slot that the
+//! contract's code pushes, or compares a mapping entry rooted at one, as `values[7][9][id]` is at
+//! the folded `values[7][9]`, with a write two levels deeper, and only the match is recorded. Its
+//! keys are the literals of the sources that the contract and the test import and the immediates,
+//! and a search that runs out of its budget leaves the run incomplete. When that search finds no
+//! match, a best-effort search over every source literal follows with a budget of its own, for slot
+//! constants written out by hand with keys from another source; when that budget runs out, the
+//! constant stays a fixed slot. A registered preimage is a real one, so this adds no unsoundness;
+//! constants that no candidate produces, such as ERC-1967 and ERC-7201 roots, stay fixed slots. The
+//! EIP-1967 proxy slots are never searched, and each contract skips its own ERC-7201 namespace
+//! members. An explicit Solidity layout base can be chosen to coincide with a folded mapping entry
+//! and must still be searched.
 
 use super::*;
 use foundry_common::{
@@ -28,6 +32,7 @@ use foundry_compilers::{
     artifacts::{Storage, StorageLayout, StorageType},
 };
 use foundry_evm::fuzz::strategies::LiteralsDictionary;
+use std::borrow::Cow;
 
 const MAX_NESTED_MAPPING_HASHES: usize = 1 << 18;
 
@@ -46,6 +51,8 @@ const MAX_NAMESPACE_SLOTS_PER_VARIABLE: u64 = 1 << 10;
 #[derive(Default)]
 pub(crate) struct FoldedSlots {
     contracts: Vec<FoldedContract>,
+    /// Every collected source literal, sorted, for the best-effort nested search.
+    literals: Vec<U256>,
     /// Slots already searched for a nested preimage.
     searched: HashSet<U256>,
     /// Mapping roots already searched for a nested preimage.
@@ -53,6 +60,11 @@ pub(crate) struct FoldedSlots {
     nested_hashes: usize,
     /// Hashes spent on compared mapping roots in this run.
     root_hashes: usize,
+    /// Hashes spent in this run by the best-effort searches over every literal, of constant slots
+    /// and of compared mapping roots. They have budgets of their own, so that they cannot starve
+    /// the search of a later slot with the scoped keys.
+    wide_nested_hashes: usize,
+    wide_root_hashes: usize,
     /// Whether a registered contract declares a mapping nested three levels deep, the only kind
     /// whose entries can be rooted at a folded nested mapping root.
     has_three_level_mapping: bool,
@@ -63,6 +75,9 @@ struct FoldedContract {
     /// Candidate keys of the nested search: the literals of the sources the contract and the test
     /// import, and the contract's `PUSH` immediates.
     keys: Vec<U256>,
+    /// Whether `keys` leave out a source literal, so that the best-effort search over every
+    /// literal can find more.
+    scoped: bool,
     constants: HashSet<U256>,
     /// Fixed storage slots occupied by ERC-7201 namespace members.
     namespace_slots: HashSet<U256>,
@@ -77,7 +92,10 @@ impl FoldedSlots {
     /// compiler saw as constants, in the sources the contract imports, and a hand-written one most
     /// likely takes its keys from the test, so the nested search takes the literals of those two
     /// import closures. Its cost grows with the square of the keys, and the literals of unrelated
-    /// sources must not change a verdict.
+    /// sources must not change a verdict. A hand-written slot with keys from another source is only
+    /// found by the best-effort search over every literal, within its own budget. When the sources
+    /// are unknown or the value limit truncated the literals, the nested search takes every
+    /// literal.
     pub(crate) fn register(
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
@@ -92,6 +110,8 @@ impl FoldedSlots {
                 maps.words.values().flatten().map(|word| (*word).into()).collect::<HashSet<U256>>()
             })
             .unwrap_or_default();
+        folded.literals = literals.iter().copied().collect();
+        folded.literals.sort_unstable();
         // An artifact's source is relative to the project root and slash-separated, as the
         // literal maps key their sources.
         let closure_words = |id: &ArtifactId| maps?.closure_words(&id.source.to_string_lossy());
@@ -114,21 +134,25 @@ impl FoldedSlots {
                 && let Some(layout) = &contract.storage_layout
             {
                 let constants = push_immediates(code.original_byte_slice()).collect::<HashSet<_>>();
-                let mut keys = match (&test_words, closure_words(id)) {
-                    (Some(test_words), Some(words)) => test_words
-                        .iter()
-                        .chain(&words)
-                        .map(|&word| word.into())
-                        .collect::<HashSet<U256>>(),
+                let (mut keys, scoped) = match (&test_words, closure_words(id)) {
+                    (Some(test_words), Some(words)) => {
+                        let keys = test_words
+                            .iter()
+                            .chain(&words)
+                            .map(|&word| word.into())
+                            .collect::<HashSet<U256>>();
+                        let scoped = literals.iter().any(|literal| !keys.contains(literal));
+                        (keys, scoped)
+                    }
                     // Without the sources, keep every literal.
-                    _ => literals.clone(),
+                    _ => (literals.clone(), false),
                 };
                 keys.extend(constants.iter().copied());
                 let mut keys = keys.into_iter().collect::<Vec<_>>();
                 keys.sort_unstable();
                 // `setUp` often keys entries by deployed accounts, such as the test contract. A
                 // folded nested slot only has constant keys, so the nested search skips them.
-                let mut first_level_keys = literals.iter().copied().collect::<Vec<_>>();
+                let mut first_level_keys = folded.literals.clone();
                 first_level_keys.extend(constants.iter().copied());
                 first_level_keys.extend(
                     executor.account_addresses.iter().map(|&address| address_word(address)),
@@ -161,6 +185,7 @@ impl FoldedSlots {
                 folded.contracts.push(FoldedContract {
                     layout: layout.clone(),
                     keys,
+                    scoped,
                     constants,
                     namespace_slots,
                 });
@@ -180,7 +205,8 @@ impl FoldedSlots {
     /// also covers a proxy that delegates to the contract. Each constant slot is searched once, so
     /// a run that never accesses such a slot pays nothing for the key product. A `mapping_root`
     /// slot, the constant root of a compared mapping chain, is only searched in variables whose
-    /// nested level holds a mapping.
+    /// nested level holds a mapping. Returns `false` when the search with the scoped keys ran out
+    /// of budget; the best-effort search over every literal that follows a miss ends silently.
     pub(crate) fn resolve_nested(
         &mut self,
         cx: &mut SymCx,
@@ -188,7 +214,6 @@ impl FoldedSlots {
         mapping_root: bool,
         deadline: Option<Instant>,
     ) -> bool {
-        let max_offset = U256::ONE << STORAGE_LAYOUT_OFFSET_BITS;
         // With an offset below `2^64`, a slot whose top 128 bits are all zeros or all ones, such
         // as solady's `_TOTAL_SUPPLY_SLOT` or `_OWNER_SLOT`, is `keccak(..) + offset` only for a
         // hash with at least 127 leading zero or one bits, so it is a fixed slot.
@@ -202,54 +227,92 @@ impl FoldedSlots {
         {
             return true;
         }
-        let (hashes, max_hashes) = if mapping_root {
-            (&mut self.root_hashes, MAX_ROOT_MAPPING_HASHES)
+        let (hashes, wide_hashes, max_hashes) = if mapping_root {
+            (&mut self.root_hashes, &mut self.wide_root_hashes, MAX_ROOT_MAPPING_HASHES)
         } else {
-            (&mut self.nested_hashes, MAX_NESTED_MAPPING_HASHES)
+            (&mut self.nested_hashes, &mut self.wide_nested_hashes, MAX_NESTED_MAPPING_HASHES)
         };
-        let mut found = false;
-        'search: for contract in self
-            .contracts
-            .iter()
-            .filter(|c| c.constants.contains(&slot) && !c.namespace_slots.contains(&slot))
-        {
-            for entry in &contract.layout.storage {
-                let Ok(root) = entry.slot.parse::<U256>() else { continue };
-                if mapping_root && !has_nested_mapping(&contract.layout, &entry.storage_type, 3) {
-                    continue;
-                }
-                let completed = walk_mapping_slots(
-                    cx,
-                    &contract.layout,
-                    root,
-                    &entry.storage_type,
-                    &contract.keys,
-                    2,
-                    &mut |cx, key, base| {
-                        if *hashes >= max_hashes || past_deadline(deadline) {
-                            return None;
-                        }
-                        *hashes += 1;
-                        let (hash, bytes) = mapping_preimage(key, base);
-                        if slot.wrapping_sub(hash) < max_offset {
-                            record_preimage_bytes(cx, hash, &bytes);
-                            found = true;
-                            return None;
-                        }
-                        Some(hash)
-                    },
-                );
-                if found {
-                    break 'search;
-                }
-                if !completed {
-                    return false;
-                }
-            }
+        let pushers = || {
+            self.contracts
+                .iter()
+                .filter(|c| c.constants.contains(&slot) && !c.namespace_slots.contains(&slot))
+        };
+        let scoped = pushers().map(|contract| (contract, Cow::Borrowed(contract.keys.as_slice())));
+        let Some(found) =
+            search_nested(cx, scoped, slot, mapping_root, hashes, max_hashes, deadline)
+        else {
+            return false;
+        };
+        if !found && *wide_hashes < max_hashes {
+            // A slot constant written out by hand may take its keys from any source. This search
+            // is best effort: when its budget runs out, the constant stays a fixed slot.
+            let literals = &self.literals;
+            let wide = pushers().filter(|contract| contract.scoped).map(|contract| {
+                let mut keys = literals.clone();
+                keys.extend(contract.constants.iter().copied());
+                keys.sort_unstable();
+                keys.dedup();
+                (contract, Cow::Owned(keys))
+            });
+            let _ = search_nested(cx, wide, slot, mapping_root, wide_hashes, max_hashes, deadline);
         }
         if mapping_root { &mut self.searched_roots } else { &mut self.searched }.insert(slot);
         true
     }
+}
+
+/// Walks the nested level of each contract's mappings with the given candidate keys until a hash
+/// lies within a struct offset below `slot`, and records that preimage. A `mapping_root` search
+/// only walks variables whose nested level holds a mapping. Each hash counts against `hashes`, up
+/// to `max_hashes`. Returns whether a preimage was found, or `None` when the budget or the
+/// deadline ended the walk first.
+fn search_nested<'a>(
+    cx: &mut SymCx,
+    contracts: impl Iterator<Item = (&'a FoldedContract, Cow<'a, [U256]>)>,
+    slot: U256,
+    mapping_root: bool,
+    hashes: &mut usize,
+    max_hashes: usize,
+    deadline: Option<Instant>,
+) -> Option<bool> {
+    let max_offset = U256::ONE << STORAGE_LAYOUT_OFFSET_BITS;
+    let mut found = false;
+    for (contract, keys) in contracts {
+        for entry in &contract.layout.storage {
+            let Ok(root) = entry.slot.parse::<U256>() else { continue };
+            if mapping_root && !has_nested_mapping(&contract.layout, &entry.storage_type, 3) {
+                continue;
+            }
+            let completed = walk_mapping_slots(
+                cx,
+                &contract.layout,
+                root,
+                &entry.storage_type,
+                &keys,
+                2,
+                &mut |cx, key, base| {
+                    if *hashes >= max_hashes || past_deadline(deadline) {
+                        return None;
+                    }
+                    *hashes += 1;
+                    let (hash, bytes) = mapping_preimage(key, base);
+                    if slot.wrapping_sub(hash) < max_offset {
+                        record_preimage_bytes(cx, hash, &bytes);
+                        found = true;
+                        return None;
+                    }
+                    Some(hash)
+                },
+            );
+            if found {
+                return Some(true);
+            }
+            if !completed {
+                return None;
+            }
+        }
+    }
+    Some(false)
 }
 
 /// Returns whether `slot` is an EIP-1967 proxy slot, `keccak256(label) - 1`. No storage layout

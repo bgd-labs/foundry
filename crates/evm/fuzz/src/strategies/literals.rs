@@ -91,13 +91,16 @@ pub struct LiteralMaps {
     /// The sources each parsed source imports, keyed as `source_words`, for every parsed source,
     /// including those whose literals are not collected.
     pub imports: HashMap<String, Vec<String>>,
+    /// Whether the value limit refused a value or stopped the collection, so that `source_words`
+    /// may lack words of the sources.
+    pub truncated: bool,
 }
 
 impl LiteralMaps {
     /// Returns the distinct words of `source` and of every source it imports, transitively, or
-    /// `None` when `source` was not parsed.
+    /// `None` when `source` was not parsed or the value limit truncated the collection.
     pub fn closure_words(&self, source: &str) -> Option<B256IndexSet> {
-        if !self.imports.contains_key(source) {
+        if self.truncated || !self.imports.contains_key(source) {
             return None;
         }
         let mut words = B256IndexSet::default();
@@ -274,9 +277,17 @@ impl LiteralsCollector {
         })
     }
 
+    /// Returns whether the value limit admits another value, and marks the output truncated when it
+    /// does not.
+    const fn has_room(&mut self) -> bool {
+        let room = self.total_values < self.max_values;
+        self.output.truncated |= !room;
+        room
+    }
+
     /// Inserts a single word value under the given type, respecting the value limit.
     fn insert_word(&mut self, ty: DynSolType, word: B256) {
-        if self.total_values < self.max_values {
+        if self.has_room() {
             self.source_words.insert(word);
             if self.output.words.entry(ty).or_default().insert(word) {
                 self.total_values += 1;
@@ -286,14 +297,14 @@ impl LiteralsCollector {
 
     /// Inserts a string value, respecting the value limit.
     fn insert_string(&mut self, s: String) {
-        if self.total_values < self.max_values && self.output.strings.insert(s) {
+        if self.has_room() && self.output.strings.insert(s) {
             self.total_values += 1;
         }
     }
 
     /// Inserts a raw bytes value, respecting the value limit.
     fn insert_bytes(&mut self, bytes: Bytes) {
-        if self.total_values < self.max_values && self.output.bytes.insert(bytes) {
+        if self.has_room() && self.output.bytes.insert(bytes) {
             self.total_values += 1;
         }
     }
@@ -464,7 +475,7 @@ impl<'ast> ast::Visit<'ast> for LiteralsCollector {
 
     fn visit_expr(&mut self, expr: &'ast ast::Expr<'ast>) -> ControlFlow<()> {
         // Stop early if we've hit the limit
-        if self.total_values >= self.max_values {
+        if !self.has_room() {
             return ControlFlow::Break(());
         }
 
@@ -1213,6 +1224,47 @@ mod tests {
         assert!(map.words.is_empty());
         assert!(map.strings.is_empty());
         assert!(map.bytes.is_empty());
+    }
+
+    #[test]
+    fn test_closure_words_follow_imports() {
+        let words = |values: &[u64]| {
+            values.iter().map(|&value| B256::from(U256::from(value))).collect::<B256IndexSet>()
+        };
+        let mut maps = LiteralMaps::default();
+        // `A` imports `B`, `B` imports `C` and `A` back, and `C` imports a parsed library source
+        // whose literals are not collected.
+        for (source, imports) in [
+            ("src/A.sol", &["src/B.sol"][..]),
+            ("src/B.sol", &["src/C.sol", "src/A.sol"]),
+            ("src/C.sol", &["lib/L.sol"]),
+            ("lib/L.sol", &[]),
+            ("src/Empty.sol", &[]),
+        ] {
+            maps.imports
+                .insert(source.into(), imports.iter().map(|&import| import.into()).collect());
+        }
+        maps.source_words.insert("src/A.sol".into(), words(&[1]));
+        maps.source_words.insert("src/B.sol".into(), words(&[2, 1]));
+        maps.source_words.insert("src/C.sol".into(), words(&[3]));
+
+        // `IndexSet` equality ignores the order.
+        assert_eq!(maps.closure_words("src/A.sol"), Some(words(&[1, 2, 3])));
+        assert_eq!(maps.closure_words("src/B.sol"), Some(words(&[1, 2, 3])));
+        assert_eq!(maps.closure_words("src/C.sol"), Some(words(&[3])));
+        assert_eq!(maps.closure_words("src/Empty.sol"), Some(B256IndexSet::default()));
+        assert_eq!(maps.closure_words("src/Missing.sol"), None);
+
+        // A truncated collection may lack words of any source.
+        maps.truncated = true;
+        assert_eq!(maps.closure_words("src/A.sol"), None);
+    }
+
+    #[test]
+    fn test_value_limit_marks_truncation() {
+        let source = "contract C { uint256 constant A = 11; uint256 constant B = 12; }";
+        assert!(!process_source_literals(source).truncated);
+        assert!(process_source_literals_with_max(source, 2).truncated);
     }
 
     // -- TEST HELPERS ---------------------------------------------------------

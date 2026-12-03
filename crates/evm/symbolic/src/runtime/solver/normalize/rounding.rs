@@ -163,7 +163,7 @@ impl ConstraintContext {
     /// `a + (c - a) * t / d` is at most `c`, and a decay `c - (c - a) * t / d` is at least `a`,
     /// once `a <= c` and the quotient is at most `c - a`.
     /// A weighted average `(p * u + q * v) / k` with `u + v <= k` is at most a bound on `p` and
-    /// `q`. Another conjunct's `x <= m * d` gives `x / d <= m` for a nonzero `d`, and so does `x`
+    /// `q`. Another conjunct's `x <= m * d` bounds `x / d` by `m` for a nonzero `d`, and also `x`
     /// rounded up as `(x - 1) / d + 1`, `(x + d - 1) / d` or `(x + e) / d` with `e < d`. A
     /// virtual-share conversion `x * (a + 1) / (b + k)` is at most `a` once `x <= b`, the constant
     /// `k` is at least 1, and `b + k` cannot wrap.
@@ -459,17 +459,11 @@ impl ConstraintContext {
                     let SymExprKind::BinOp(SymBinOp::Mul, left, right) = dividend.kind() else {
                         return None;
                     };
-                    let range = self
-                        .interval_cached(divisor, intervals, remaining)
+                    self.interval_cached(divisor, intervals, remaining)
                         .filter(|range| !range.min.is_zero())?;
-                    let addend_fits = addend.is_none_or(|addend| {
-                        matches!(addend.kind(), SymExprKind::BinOp(SymBinOp::Sub, value, one)
-                            if value == divisor && one.as_const() == Some(U256::ONE))
-                            || self
-                                .interval_cached(addend, intervals, remaining)
-                                .is_some_and(|addend| addend.max < range.min)
-                    });
-                    if !addend_fits {
+                    if !addend.is_none_or(|addend| {
+                        self.addend_below_divisor(addend, divisor, intervals, remaining)
+                    }) {
                         return None;
                     }
                     let factors = [(left, right), (right, left)].map(|(factor, other)| {
@@ -644,21 +638,11 @@ impl ConstraintContext {
             let selected = matches!(small.kind(), SymExprKind::Ite(..));
             (bounded(x, d).then_some(d), (!selected).then_some(x))
         } else if let Some((dividend, d)) = small.udiv_operands() {
-            let below_divisor = |bias: &SymExpr,
-                                 intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
-                                 remaining: &mut usize| {
-                matches!(bias.kind(), SymExprKind::BinOp(SymBinOp::Sub, value, one)
-                    if value == d && one.as_const() == Some(U256::ONE))
-                    || self
-                        .interval_cached(bias, intervals, remaining)
-                        .zip(self.interval_cached(d, intervals, remaining))
-                        .is_some_and(|(bias, d)| bias.max < d.min)
-            };
             let rounded = bounded(dividend, d)
                 || ceil_sum_operands(small).is_some_and(|(x, _)| bounded(x, d))
                 || matches!(dividend.kind(), SymExprKind::BinOp(SymBinOp::Add, a, b)
                 if [(a, b), (b, a)].into_iter().any(|(x, bias)| {
-                    bounded(x, d) && below_divisor(bias, intervals, remaining)
+                    bounded(x, d) && self.addend_below_divisor(bias, d, intervals, remaining)
                 }));
             (rounded.then_some(d), None)
         } else {
@@ -922,6 +906,23 @@ impl ConstraintContext {
                 .interval_cached(factor, intervals, remaining)
                 .zip(self.interval_cached(divisor, intervals, remaining))
                 .is_some_and(|(factor, divisor)| factor.max <= divisor.min)
+    }
+
+    /// Returns whether `addend < divisor`, from the addend being `divisor - 1` or from value
+    /// ranges. The caller proves the divisor nonzero, or `divisor - 1` would wrap.
+    fn addend_below_divisor(
+        &self,
+        addend: &SymExpr,
+        divisor: &SymExpr,
+        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
+        remaining: &mut usize,
+    ) -> bool {
+        matches!(addend.kind(), SymExprKind::BinOp(SymBinOp::Sub, value, one)
+            if value == divisor && one.as_const() == Some(U256::ONE))
+            || self
+                .interval_cached(addend, intervals, remaining)
+                .zip(self.interval_cached(divisor, intervals, remaining))
+                .is_some_and(|(addend, divisor)| addend.max < divisor.min)
     }
 
     /// Bounds a subtraction only when the relation proves it cannot underflow.

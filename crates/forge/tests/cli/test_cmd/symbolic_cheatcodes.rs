@@ -3734,7 +3734,7 @@ abstract contract PrankedNonceChecks is Test {
     // The first call's increment may have landed on the contract deployed after it, which the
     // run did not know then, so the second call forks the sender again, and the branch where it
     // names that contract reports incomplete under isolation, as before.
-    function checkSecondCallAfterDeployment(address sender) public {
+    function checkSecondCallAfterDeployment(address sender) public virtual {
         vm.prank(sender);
         counter.poke();
         Empty later = new Empty();
@@ -3754,11 +3754,58 @@ abstract contract PrankedNonceChecks is Test {
         counter.poke();
         assert(address(new Empty()) == predicted);
     }
+
+    // Fails for `sender == address(1)` under isolation: a precompile the run touched is a known
+    // account, which the increment reaches like any other.
+    function checkTouchedPrecompileNonce(address sender) public {
+        vm.deal(address(1), 1);
+        vm.prank(sender);
+        counter.poke();
+        assert(vm.getNonce(address(1)) == 0);
+    }
+
+    // Fails for `sender == address(2)` under isolation: reading its code touched it.
+    function checkPrecompileNonceAfterCodeRead(address sender) public {
+        uint256 size = address(2).code.length;
+        vm.prank(sender);
+        counter.poke();
+        assert(vm.getNonce(address(2)) == size);
+    }
+
+    // Fails for `sender == address(1)` under isolation: the increment makes the emptied account
+    // exist, so it gets a code hash.
+    function checkTouchedPrecompileHash(address sender) public {
+        vm.deal(address(1), 1);
+        vm.deal(address(1), 0);
+        vm.prank(sender);
+        counter.poke();
+        assert(address(1).codehash == bytes32(0));
+    }
+
+    // Fails for `sender == address(9)` under isolation.
+    function checkTouchedPrecompileTwoCalls(address sender) public {
+        vm.deal(address(9), 1);
+        vm.startPrank(sender);
+        counter.poke();
+        counter.poke();
+        vm.stopPrank();
+        assert(vm.getNonce(address(9)) != 2);
+    }
 }
 
-contract SymbolicPrankedNonce is PrankedNonceChecks {}
+// Four paths keep each check on the free sender: forking it over the known accounts, as the run
+// after a free sender gave no verdict does, takes more. Only the check whose second call forks
+// the sender needs more.
+/// forge-config: default.symbolic.max_paths = 4
+contract SymbolicPrankedNonce is PrankedNonceChecks {
+    /// forge-config: default.symbolic.max_paths = 32
+    function checkSecondCallAfterDeployment(address sender) public override {
+        super.checkSecondCallAfterDeployment(sender);
+    }
+}
 
 /// forge-config: default.isolate = false
+/// forge-config: default.symbolic.max_paths = 4
 contract SymbolicPrankedNonceNoIsolation is PrankedNonceChecks {}
 "#,
     );
@@ -3794,7 +3841,7 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 11 tests for test/SymbolicPrankedNonce.t.sol:SymbolicPrankedNonce
+Ran 15 tests for test/SymbolicPrankedNonce.t.sol:SymbolicPrankedNonce
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCalleeReadsSenderNonce(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCreateAfterPrankedCall(address) ([METRICS])
 [PASS] checkCreateAtKnownAddressAfterPrankedCall(address) ([METRICS])
@@ -3803,10 +3850,14 @@ Ran 11 tests for test/SymbolicPrankedNonce.t.sol:SymbolicPrankedNonce
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFixedSenderNonce(address) ([METRICS])
 [PASS] checkFixedSenderNonceIncremented(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOwnNonceAfterPrankedCall(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrecompileNonceAfterCodeRead(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkSecondCallAfterDeployment(address) ([METRICS])
 [FAIL: vm.setNonce: new nonce (1) must be strictly equal to or higher than the account's current nonce (2); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetNonceAfterPrankedCall(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTouchedPrecompileHash(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTouchedPrecompileNonce(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTouchedPrecompileTwoCalls(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkValueCallFromFreeSender(address) ([METRICS])
-Suite result: FAILED. 2 passed; 9 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 2 passed; 13 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
@@ -3822,7 +3873,7 @@ Suite result: FAILED. 2 passed; 9 failed; 0 skipped; [ELAPSED]
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 11 tests for test/SymbolicPrankedNonce.t.sol:SymbolicPrankedNonceNoIsolation
+Ran 15 tests for test/SymbolicPrankedNonce.t.sol:SymbolicPrankedNonceNoIsolation
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCalleeReadsSenderNonce(address) ([METRICS])
 [PASS] checkCreateAfterPrankedCall(address) ([METRICS])
 [PASS] checkCreateAtKnownAddressAfterPrankedCall(address) ([METRICS])
@@ -3831,10 +3882,14 @@ Ran 11 tests for test/SymbolicPrankedNonce.t.sol:SymbolicPrankedNonceNoIsolation
 [PASS] checkFixedSenderNonce(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFixedSenderNonceIncremented(address) ([METRICS])
 [PASS] checkOwnNonceAfterPrankedCall(address) ([METRICS])
+[PASS] checkPrecompileNonceAfterCodeRead(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSecondCallAfterDeployment(address) ([METRICS])
 [PASS] checkSetNonceAfterPrankedCall(address) ([METRICS])
+[PASS] checkTouchedPrecompileHash(address) ([METRICS])
+[PASS] checkTouchedPrecompileNonce(address) ([METRICS])
+[PASS] checkTouchedPrecompileTwoCalls(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkValueCallFromFreeSender(address) ([METRICS])
-Suite result: FAILED. 7 passed; 4 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 11 passed; 4 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
@@ -3939,6 +3994,342 @@ Ran 5 tests for test/SymbolicPrankedRoles.t.sol:SymbolicPrankedRoles
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCancelWithoutGuardian(address,address,bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCancelWithoutScheduler(address,address,bytes32) ([METRICS])
 Suite result: FAILED. 1 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A nonce read of an account the pranked sender may name, and a CREATE or CREATE2 that depends on
+// one, decide the sender against that account, so the usual idioms keep a concrete nonce. The
+// budgets are below the paths of a run that forks the sender over every known account.
+#[forgetest_init]
+fn symbolic_pranked_sender_nonce_reads_decide_sender(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_pranked_sender_nonce_reads_decide_sender");
+
+    prj.add_test(
+        "SymbolicPrankedNonceReads.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Counter {
+    uint256 public pokes;
+
+    function poke() external {
+        pokes++;
+    }
+}
+
+contract Empty {}
+
+// Four paths keep each check on the free sender: forking it over the known accounts, as the run
+// after a free sender gave no verdict does, takes more.
+/// forge-config: default.symbolic.max_paths = 4
+contract SymbolicPrankedNonceReads is Test {
+    Counter counter;
+    Counter other;
+
+    function setUp() public {
+        counter = new Counter();
+        other = new Counter();
+    }
+
+    function create2(bytes32 salt) internal returns (address created) {
+        bytes memory code = type(Empty).creationCode;
+        assembly {
+            created := create2(0, add(code, 0x20), mload(code), salt)
+        }
+    }
+
+    function checkPredictThenCreate(address sender) public {
+        vm.prank(sender);
+        counter.poke();
+        address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
+        assert(address(new Empty()) == predicted);
+    }
+
+    function checkBumpNonceIdiom(address sender) public {
+        vm.prank(sender);
+        counter.poke();
+        vm.setNonce(address(this), vm.getNonce(address(this)) + 1);
+        counter.poke();
+    }
+
+    // The sender's own placeholder account, which the code read cached, is not an account it
+    // may name, so its increment is counted once.
+    function checkAssumeEoaThenPrank(address sender) public {
+        vm.assume(sender.code.length == 0);
+        uint64 before = vm.getNonce(sender);
+        vm.prank(sender);
+        counter.poke();
+        assert(vm.getNonce(sender) == before + 1);
+    }
+
+    // The test contract's own calls add to the increment the sender may have made. Fails for
+    // `sender == address(this)`.
+    function checkOwnCallsBetween(address sender) public {
+        uint64 before = vm.getNonce(address(this));
+        counter.poke();
+        vm.prank(sender);
+        counter.poke();
+        counter.poke();
+        assert(vm.getNonce(address(this)) == before + 2);
+    }
+
+    function checkOwnCallsBetweenCounted(address sender) public {
+        uint64 before = vm.getNonce(address(this));
+        counter.poke();
+        vm.prank(sender);
+        counter.poke();
+        counter.poke();
+        uint64 nonce = vm.getNonce(address(this));
+        assert(nonce == before + 2 || (nonce == before + 3 && sender == address(this)));
+    }
+
+    // CREATE2 increments its creator's nonce, which the sender's increment may have reached.
+    // Fails for `sender == address(this)`.
+    function checkNonceAfterCreate2(address sender) public {
+        uint64 before = vm.getNonce(address(this));
+        vm.prank(sender);
+        counter.poke();
+        new Empty{salt: 0}();
+        assert(vm.getNonce(address(this)) == before + 1);
+    }
+
+    function checkNonceAfterCreate2Counted(address sender) public {
+        uint64 before = vm.getNonce(address(this));
+        vm.prank(sender);
+        counter.poke();
+        new Empty{salt: 0}();
+        assert(vm.getNonce(address(this)) == before + 1 + (sender == address(this) ? 1 : 0));
+    }
+
+    // The CREATE2 address is a known account the increment may have reached, which then
+    // collides. Fails for `sender == predicted`.
+    function checkCreate2Collision(address sender) public {
+        address predicted =
+            vm.computeCreate2Address(bytes32(0), keccak256(type(Empty).creationCode), address(this));
+        vm.deal(predicted, 1);
+        vm.prank(sender);
+        counter.poke();
+        assert(create2(bytes32(0)) != address(0));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic"])).failure().stdout_eq(str![[r#"
+...
+Ran 8 tests for test/SymbolicPrankedNonceReads.t.sol:SymbolicPrankedNonceReads
+[PASS] checkAssumeEoaThenPrank(address) ([METRICS])
+[PASS] checkBumpNonceIdiom(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCreate2Collision(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNonceAfterCreate2(address) ([METRICS])
+[PASS] checkNonceAfterCreate2Counted(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOwnCallsBetween(address) ([METRICS])
+[PASS] checkOwnCallsBetweenCounted(address) ([METRICS])
+[PASS] checkPredictThenCreate(address) ([METRICS])
+Suite result: FAILED. 5 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Where a pranked call's increment cannot be kept exact, the free sender gives no verdict: a
+// failed call's nonce write that replays on an account the increment may have reached stops the
+// run, which then forks the sender at the call, and state written through the sender before the
+// run knew an account keeps the sender from being left free.
+#[forgetest_init]
+fn symbolic_pranked_sender_left_free_only_where_nonce_is_exact(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_pranked_sender_left_free_only_where_nonce_is_exact");
+
+    prj.add_test(
+        "SymbolicPrankedNonceExact.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Counter {
+    Vm constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    uint256 public pokes;
+
+    function poke() external {
+        pokes++;
+    }
+
+    function senderCodeSize() external view returns (uint256) {
+        return msg.sender.code.length;
+    }
+
+    function setNonceUnsafeAndRevert(address account, uint64 nonce) external {
+        VM.setNonceUnsafe(account, nonce);
+        revert("undone");
+    }
+}
+
+contract SymbolicPrankedNonceExact is Test {
+    Counter counter;
+    Counter other;
+
+    function setUp() public {
+        counter = new Counter();
+        other = new Counter();
+    }
+
+    // The failed call's nonce write survives it and replays on an account the sender's increment
+    // may have reached, which the free sender does not model, so the test runs again with the
+    // sender forked at the call, which proves the property.
+    function checkReplayedNonceWrite(address sender) public {
+        vm.prank(sender);
+        counter.poke();
+        try counter.setNonceUnsafeAndRevert(address(other), 0) {} catch {}
+        assert(vm.getNonce(address(other)) == 0);
+    }
+
+    // The etched code reached the account the deal made known afterwards only where `who`
+    // names it, so the pranked call cannot guard `who` for that account and forks it.
+    function checkEtchThenKnownThenPrank(address who) public {
+        vm.assume(uint160(who) > 0x100);
+        vm.etch(who, hex"602a60005260206000f3");
+        vm.deal(address(0xB0B), 1);
+        vm.prank(who);
+        uint256 size = counter.senderCodeSize();
+        assert(size != 10 || who != address(0xB0B));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic"])).failure().stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicPrankedNonceExact.t.sol:SymbolicPrankedNonceExact
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkEtchThenKnownThenPrank(address) ([METRICS])
+[PASS] checkReplayedNonceWrite(address) ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A callee that reads a mapping keyed by `msg.sender` over storage `setUp` wrote gives a model of
+// the free sender that need not replay, and a symbolic `SELFDESTRUCT` beneficiary is not modeled.
+// The test then runs again with the sender forked over the known accounts, which finds the
+// counterexample.
+#[forgetest_init]
+fn symbolic_pranked_sender_forks_when_free_sender_fails(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_pranked_sender_forks_when_free_sender_fails");
+
+    prj.add_test(
+        "SymbolicPrankedStorage.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Guarded {
+    mapping(address => bool) public isAdmin;
+    bool public paused;
+
+    constructor() {
+        isAdmin[msg.sender] = true;
+    }
+
+    function pause() external {
+        require(isAdmin[msg.sender], "admin");
+        paused = true;
+    }
+}
+
+contract Token {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+    mapping(address => bool) public frozen;
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    function approve(address spender, uint256 amount) external {
+        allowance[msg.sender][spender] = amount;
+    }
+
+    function freeze(address account) external {
+        frozen[account] = true;
+    }
+
+    function burnMine() external returns (uint256 burned) {
+        burned = balanceOf[msg.sender];
+        balanceOf[msg.sender] = 0;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external {
+        require(!frozen[msg.sender], "frozen");
+        allowance[from][msg.sender] -= amount;
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+    }
+}
+
+contract Vault {
+    receive() external payable {}
+
+    function close() external {
+        selfdestruct(payable(msg.sender));
+    }
+}
+
+contract Spender {}
+
+contract SymbolicPrankedStorage is Test {
+    Guarded guarded;
+    Token token;
+    Spender spender;
+    Vault vault;
+
+    function setUp() public {
+        guarded = new Guarded();
+        token = new Token();
+        spender = new Spender();
+        token.mint(address(this), 100);
+        token.approve(address(spender), 5);
+        token.freeze(address(token));
+        vault = new Vault();
+        vm.deal(address(vault), 10);
+    }
+
+    // Fails for `sender == address(this)`, the admin.
+    function checkNobodyPauses(address sender) public {
+        vm.prank(sender);
+        (bool ok,) = address(guarded).call(abi.encodeCall(Guarded.pause, ()));
+        assert(!ok);
+    }
+
+    // Fails for `sender == address(this)`, which holds 100.
+    function checkBurnNothing(address sender) public {
+        vm.prank(sender);
+        assert(token.burnMine() == 0);
+    }
+
+    // Fails for `sender == address(spender)`, which holds an allowance.
+    function checkTransferFromAlwaysFails(address sender) public {
+        vm.prank(sender);
+        (bool ok,) =
+            address(token).call(abi.encodeCall(Token.transferFrom, (address(this), address(1), 5)));
+        assert(!ok);
+    }
+
+    // Fails for `sender == address(spender)`, which receives the vault's balance.
+    function checkCalleeDestroysToSender(address sender) public {
+        uint256 before = address(spender).balance;
+        vm.prank(sender);
+        vault.close();
+        assert(address(spender).balance == before);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic"])).failure().stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicPrankedStorage.t.sol:SymbolicPrankedStorage
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBurnNothing(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCalleeDestroysToSender(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNobodyPauses(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTransferFromAlwaysFails(address) ([METRICS])
+Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

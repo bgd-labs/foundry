@@ -711,8 +711,9 @@ impl SymbolicExecutor {
     /// rest of a `vm.store` write each account under a guard instead. A word written that way is
     /// decided only once a call targets it, a pranked call that may send value takes it as caller
     /// or origin, or a cheatcode other than these writes and their reads takes it. The nonce
-    /// cheatcodes and `vm.deployCode` also decide each caller word whose isolated-call nonce
-    /// increments may land on the account whose nonce they read, against that account alone.
+    /// cheatcodes, `vm.getNonce` of an account the path fixes, and `vm.deployCode` also decide
+    /// each caller word whose isolated-call nonce increments may land on the account whose nonce
+    /// they read, against that account alone.
     pub(super) fn free_address_write_targets(
         &mut self,
         executor: &ExecutorView<'_>,
@@ -874,6 +875,16 @@ impl SymbolicExecutor {
                     words = self.creation_nonce_words(executor, state, creator, words)?;
                 }
             }
+            // `vm.getNonce` of an account the path fixes returns a constant, as other cheatcodes,
+            // such as `vm.setNonce` and `vm.computeCreateAddress`, need it. A free address reads
+            // the symbolic sum of the increments instead.
+            if selector == getNonce_0Call::SELECTOR {
+                let word = read_abi_word_arg(&mut self.cx, memory, args_offset, 0)?;
+                let address = word.address_operand(&mut self.cx);
+                if let Some(value) = state.constrained_word(&mut self.cx, &address) {
+                    words = self.nonce_increment_words(state, word_to_address(value), words);
+                }
+            }
             // These take their other arguments as symbolic words, so a guarded word there, such
             // as a storage slot hashed from it, needs no decision. A prank only records its
             // sender and origin words, which the call or CREATE it applies to decides.
@@ -1011,12 +1022,19 @@ impl SymbolicExecutor {
             return None;
         }
         let word = state.prank.next_caller_word()?.clone();
-        if state.prank.has_origin_word(&word)
+        // A pranked origin still forks at the call, which decides a word that is also the
+        // caller anyway.
+        if self.decide_pranked_senders
+            || state.prank.has_origin_word(&word)
             || state.constrained_word(&mut self.cx, &word).is_some()
         {
             return None;
         }
         let address = word.clone().address_operand(&mut self.cx);
+        // With the alias in place, the known accounts leave out the word's own representative
+        // account, which a read through the word before it had an alias may have cached and
+        // which stands for the accounts the guard leaves out.
+        state.world.symbolic_address_slot(word.clone());
         let candidates = state
             .world
             .concrete_alias_candidates(executor)
@@ -1033,8 +1051,8 @@ impl SymbolicExecutor {
         if !state.world.guard_covers(&word, &candidates) {
             return None;
         }
-        state.world.symbolic_address_slot(word.clone());
         state.world.guard_symbolic_address(&word, &candidates, false);
+        self.deferred_pranked_sender = true;
         Some(word)
     }
 
@@ -1083,10 +1101,10 @@ impl SymbolicExecutor {
             return Ok(words);
         }
         words = self.nonce_increment_words(state, creator, words);
-        for nonce in state.world.possible_nonces(executor, creator)? {
-            words = self.nonce_increment_words(state, creator.create(nonce), words);
-        }
-        Ok(words)
+        // A branch that decides a word against `creator` runs the create again, which then
+        // reads the nonce the increments gave it.
+        let nonce = state.world.stored_nonce(executor, creator)?;
+        Ok(self.nonce_increment_words(state, creator.create(nonce), words))
     }
 
     /// Guards each of `words` for the candidates a fork is about to decide.

@@ -2916,26 +2916,6 @@ impl SymbolicWorld {
             .collect()
     }
 
-    /// Returns each nonce `account` may hold: the nonce the world holds plus the isolated-call
-    /// increments through any of the guarded caller words that may name it.
-    pub(crate) fn possible_nonces(
-        &self,
-        executor: &ExecutorView<'_>,
-        account: Address,
-    ) -> Result<Vec<u64>, SymbolicError> {
-        let mut nonces = vec![self.stored_nonce(executor, account)?];
-        for (_, address, count) in &self.guarded_nonce_increments {
-            if *address == account {
-                let incremented =
-                    nonces.iter().map(|nonce| nonce.saturating_add(*count)).collect::<Vec<_>>();
-                nonces.extend(incremented);
-                nonces.sort_unstable();
-                nonces.dedup();
-            }
-        }
-        Ok(nonces)
-    }
-
     /// Ends the isolated-call nonce increments through the aliased word `expr`, which the path
     /// fixed to `account`: those listed for `account` land on it, the others on no account.
     pub(crate) fn settle_guarded_nonce_increments(
@@ -3597,7 +3577,7 @@ impl SymbolicWorld {
 
     /// Returns the nonce the world holds for `address`, without the isolated-call increments
     /// that guarded caller words may land on it.
-    fn stored_nonce(
+    pub(crate) fn stored_nonce(
         &self,
         executor: &ExecutorView<'_>,
         address: Address,
@@ -3696,8 +3676,7 @@ impl SymbolicWorld {
     /// Increments the nonce of `caller`, the account an isolated call runs as, which the word
     /// `caller_word` names. The representative account of a guarded word stands only for the
     /// accounts the guard leaves out, so the increment also lands on each other account the guard
-    /// lists, where the word names it. Precompiles stay out: like other state written through the
-    /// word, the increment shows through the word but not through a precompile's own address.
+    /// lists, precompiles included, where the word names it.
     pub(crate) fn increment_caller_nonce(
         &mut self,
         executor: &ExecutorView<'_>,
@@ -3711,11 +3690,9 @@ impl SymbolicWorld {
             return Ok(());
         }
         let alias = alias.clone();
-        let accounts = guarded
-            .keys()
-            .copied()
-            .filter(|address| !is_precompile_for_spec(*address, executor.spec_id))
-            .collect::<Vec<_>>();
+        // The representative account already took the increment.
+        let accounts =
+            guarded.keys().copied().filter(|address| *address != caller).collect::<Vec<_>>();
         let state = Arc::make_mut(&mut self.state);
         for account in accounts {
             match state

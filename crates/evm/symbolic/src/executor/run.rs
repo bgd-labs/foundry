@@ -21,7 +21,37 @@ impl SymbolicExecutor {
             stateless_retry_safe: true,
             folded_slots: FoldedSlots::default(),
             equivalence: None,
+            decide_pranked_senders: false,
+            deferred_pranked_sender: false,
         }
+    }
+
+    /// Makes every call a prank applies to fork a free pranked sender over the accounts the run
+    /// knows, as a call that sends value does, instead of leaving the sender of a call that sends
+    /// no value free.
+    ///
+    /// A free sender keeps a property that holds on one path, but the solver may then pick a
+    /// sender whose counterexample does not replay, for example when the callee reads a mapping
+    /// keyed by the sender over storage `setUp` wrote. Callers run again with this setting when
+    /// [`Self::deferred_pranked_sender`] reports that the run left a sender free and its result
+    /// was not usable.
+    pub const fn deciding_pranked_senders(mut self) -> Self {
+        self.decide_pranked_senders = true;
+        self
+    }
+
+    /// Whether the last run left a pranked sender free at a call it applies to.
+    pub const fn deferred_pranked_sender(&self) -> bool {
+        self.deferred_pranked_sender
+    }
+
+    /// Whether an incomplete result of `kind` with `stats` stopped at a feature the engine does
+    /// not model rather than at the path or solver-query budget, which a run that forks the
+    /// pranked senders would only exhaust again.
+    pub fn stopped_before_budget(&self, kind: SymbolicStopReason, stats: &SymbolicStats) -> bool {
+        kind == SymbolicStopReason::Stuck
+            && stats.paths < self.config.path_width() as usize
+            && stats.solver_queries < self.config.max_solver_queries as usize
     }
 
     /// Whether an equivalence check leaves out inputs that run out of gas.
@@ -38,6 +68,7 @@ impl SymbolicExecutor {
         self.deferred_incomplete = None;
         self.nested_deferred_mode = DeferredPathMode::Skip;
         self.stateless_retry_safe = true;
+        self.deferred_pranked_sender = false;
         self.deadline = if use_wall_clock_deadline {
             self.config
                 .timeout

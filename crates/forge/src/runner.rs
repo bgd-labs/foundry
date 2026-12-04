@@ -2714,19 +2714,77 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         }
         let symbolic_config = self.config.symbolic.clone();
         let mut symbolic = SymbolicExecutor::new(symbolic_config.clone());
-        let result =
-            symbolic.run(self.symbolic_run_input(func, self.sender, false, corpus_seeds, None));
+        let result = symbolic.run(self.symbolic_run_input(
+            func,
+            self.sender,
+            false,
+            corpus_seeds.clone(),
+            None,
+        ));
+        // A pranked sender the run left free may give a counterexample that does not replay, or
+        // reach a feature that needs it concrete before the budget runs out. Forking it over the
+        // known accounts at the call, as a call that sends value does, may still find a
+        // counterexample, which then counts. A proof of that run counts only when the first run
+        // stopped at such a feature, never against a counterexample model the replay rejected.
+        let retry = match &result {
+            _ if !symbolic.deferred_pranked_sender() => None,
+            SymbolicRunResult::Counterexample { .. } => Some(false),
+            SymbolicRunResult::Incomplete { kind, stats, .. }
+                if symbolic.stopped_before_budget(*kind, stats) =>
+            {
+                Some(true)
+            }
+            _ => None,
+        };
+        let saved_result = retry.is_some().then(|| self.result.clone());
+        let mut outcome = self.symbolic_test_outcome(func, result, &symbolic_config);
+        if let (Some(accept_proof), Some(saved_result)) = (retry, saved_result)
+            && outcome.0 == TestStatus::Failure
+            && outcome.2.is_none()
+        {
+            let mut deciding =
+                SymbolicExecutor::new(symbolic_config.clone()).deciding_pranked_senders();
+            let result =
+                deciding.run(self.symbolic_run_input(func, self.sender, false, corpus_seeds, None));
+            if matches!(result, SymbolicRunResult::Counterexample { .. })
+                || (accept_proof && matches!(result, SymbolicRunResult::Safe { .. }))
+            {
+                let first_result = std::mem::replace(&mut self.result, saved_result);
+                let decided = self.symbolic_test_outcome(func, result, &symbolic_config);
+                if decided.0 == TestStatus::Success || decided.2.is_some() {
+                    outcome = decided;
+                } else {
+                    self.result = first_result;
+                }
+            }
+        }
+        let (status, reason, counterexample, symbolic_result) = outcome;
+        let symbolic_result = match corpus_seed_metadata {
+            Some(metadata) => symbolic_result.with_corpus_seeds(metadata),
+            None => symbolic_result,
+        };
+        self.result.symbolic_result(status, reason, counterexample, symbolic_result);
+        self.result
+    }
 
-        let (status, reason, counterexample, symbolic_result) = match result {
+    /// Turns the result of a symbolic run of `func` into its test status, reason, and
+    /// counterexample, replaying a counterexample concretely first.
+    fn symbolic_test_outcome(
+        &mut self,
+        func: &Function,
+        result: SymbolicRunResult,
+        symbolic_config: &SymbolicConfig,
+    ) -> (TestStatus, Option<String>, Option<CounterExample>, SymbolicResult) {
+        match result {
             SymbolicRunResult::Safe { stats, .. } => {
-                (TestStatus::Success, None, None, SymbolicResult::pass(&symbolic_config, stats))
+                (TestStatus::Success, None, None, SymbolicResult::pass(symbolic_config, stats))
             }
             SymbolicRunResult::Incomplete { kind, reason, stats } => (
                 TestStatus::Failure,
                 Some(format!("incomplete symbolic execution ({kind:?}): {reason}")),
                 None,
                 SymbolicResult::incomplete(
-                    &symbolic_config,
+                    symbolic_config,
                     kind,
                     reason,
                     stats,
@@ -2750,15 +2808,9 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 memory_halt_pc,
                 storage,
                 stats,
-                &symbolic_config,
+                symbolic_config,
             ),
-        };
-        let symbolic_result = match corpus_seed_metadata {
-            Some(metadata) => symbolic_result.with_corpus_seeds(metadata),
-            None => symbolic_result,
-        };
-        self.result.symbolic_result(status, reason, counterexample, symbolic_result);
-        self.result
+        }
     }
 
     /// Replays a symbolic counterexample concretely, minimizing and persisting it when it

@@ -588,6 +588,11 @@ pub struct SymbolicExecutor {
     folded_slots: runtime::FoldedSlots,
     /// Set while an equivalence check runs.
     equivalence: Option<EquivalenceMode>,
+    /// Fork a free pranked sender over the known accounts at every call it applies to, instead
+    /// of leaving the sender of a call that sends no value free.
+    decide_pranked_senders: bool,
+    /// Whether the current run left a pranked sender free at a call.
+    deferred_pranked_sender: bool,
 }
 
 /// Settings of a running equivalence check.

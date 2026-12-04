@@ -15197,6 +15197,10 @@ contract SymbolicProductLowerBound {
     }
 }
 
+// A checked `a / d * k` cannot overflow once `k <= d`, also when the multiplied value is only
+// capped at the quotient, directly or through a chain of comparisons, as for a fee charged on a
+// share capped at `gross * BPS / (BPS + feeBps)`. A floor, another rate's divisor, twice the share
+// or a wrapping divisor can still overflow.
 #[forgetest_init]
 fn symbolic_proves_checked_mul_of_symbolic_quotient(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_checked_mul_of_symbolic_quotient");
@@ -15205,97 +15209,12 @@ fn symbolic_proves_checked_mul_of_symbolic_quotient(prj: _, cmd: _) {
         "SymbolicQuotientMul.t.sol",
         r#"
 contract SymbolicQuotientMulTest {
+    uint256 internal constant BPS = 10_000;
+    uint256 internal constant LIMIT = type(uint256).max / BPS;
+
     function quotientMul(uint256 a, uint256 d, uint256 k) external pure returns (uint256) {
         return a / d * k;
     }
-
-    // `a / d * k` fits in 192 bits, so its checked multiply cannot overflow.
-    function checkBoundedQuotientMul(uint128 a, uint128 d, uint64 k) public view {
-        if (d == 0) return;
-        (bool ok,) = address(this).staticcall(abi.encodeCall(this.quotientMul, (a, d, k)));
-        assert(ok);
-    }
-
-    function checkWideQuotientMul(uint256 a, uint256 d, uint256 k) public view {
-        if (d == 0) return;
-        (bool ok,) = address(this).staticcall(abi.encodeCall(this.quotientMul, (a, d, k)));
-        assert(ok);
-    }
-
-    // `x / d * d <= x`, so its checked multiply cannot overflow in either order.
-    function checkRoundDownMultiple(uint256 x, uint256 d) public pure {
-        if (d == 0) return;
-        assert(x / d * d <= x);
-        assert(d * (x / d) <= x);
-    }
-
-    // Dividing first rounds down, so a fee of at most 100% cannot exceed the amount.
-    function checkDivideFirstFee(uint256 amount, uint16 bps) public pure {
-        if (bps > 10000) return;
-        assert(amount / 10000 * bps <= amount);
-    }
-
-    function checkDivideFirstFeeAboveFull(uint256 amount, uint16 bps) public pure {
-        if (bps > 10001) return;
-        assert(amount / 10000 * bps <= amount);
-    }
-}
-"#,
-    );
-    for optimized in [false, true] {
-        prj.update_config(|config| config.optimizer = Some(optimized));
-        let output = cmd
-            .forge_fuse()
-            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicQuotientMul"])
-            .assert_failure()
-            .get_output()
-            .stdout
-            .clone();
-
-        let result = json_test_result(&output, "checkBoundedQuotientMul(uint128,uint128,uint64)");
-        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}");
-        assert_eq!(
-            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
-            "optimized={optimized}"
-        );
-
-        let result = json_test_result(&output, "checkWideQuotientMul(uint256,uint256,uint256)");
-        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "optimized={optimized}");
-        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "optimized={optimized}");
-
-        let result = json_test_result(&output, "checkRoundDownMultiple(uint256,uint256)");
-        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}");
-        assert_eq!(
-            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
-            "optimized={optimized}"
-        );
-
-        let result = json_test_result(&output, "checkDivideFirstFee(uint256,uint16)");
-        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}");
-        assert_eq!(
-            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
-            "optimized={optimized}"
-        );
-
-        let result = json_test_result(&output, "checkDivideFirstFeeAboveFull(uint256,uint16)");
-        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "optimized={optimized}");
-        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "optimized={optimized}");
-    }
-}
-
-// A fee charged on a share capped at `gross * BPS / (BPS + feeBps)` cannot overflow its checked
-// multiply, also when the cap holds through a chain of comparisons. A floor, another rate's
-// divisor, twice the share, a wrapping divisor or a signed product can still overflow.
-#[forgetest_init]
-fn symbolic_proves_checked_mul_of_capped_quotient(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_checked_mul_of_capped_quotient");
-
-    prj.add_test(
-        "SymbolicCappedQuotientMul.t.sol",
-        r#"
-contract SymbolicCappedQuotientMulTest {
-    uint256 internal constant BPS = 10_000;
-    uint256 internal constant LIMIT = type(uint256).max / BPS;
 
     function cappedFee(uint256 gross, uint256 cap, uint16 feeBps) external pure returns (uint256) {
         uint256 share = gross * BPS / (BPS + feeBps);
@@ -15329,8 +15248,8 @@ contract SymbolicCappedQuotientMulTest {
         returns (uint256)
     {
         uint256 share = gross * BPS / (BPS + otherBps);
-        if (share >= cap) share = cap;
-        return share * feeBps / BPS;
+        require(cap <= share);
+        return cap * feeBps / BPS;
     }
 
     function doubledCapFee(uint256 gross, uint256 cap, uint16 feeBps)
@@ -15354,14 +15273,39 @@ contract SymbolicCappedQuotientMulTest {
         }
         require(divisor != 0);
         uint256 share = gross * BPS / divisor;
-        if (share >= cap) share = cap;
-        return share * feeBps / BPS;
+        require(cap <= share);
+        return cap * feeBps / BPS;
     }
 
-    function signedFee(uint256 gross, uint256 cap, uint16 feeBps) external pure returns (int256) {
-        uint256 share = gross / (uint256(feeBps) + 1);
-        if (share >= cap) share = cap;
-        return int256(share) * int256(uint256(feeBps));
+    // `a / d * k` fits in 192 bits, so its checked multiply cannot overflow.
+    function checkBoundedQuotientMul(uint128 a, uint128 d, uint64 k) public view {
+        if (d == 0) return;
+        (bool ok,) = address(this).staticcall(abi.encodeCall(this.quotientMul, (a, d, k)));
+        assert(ok);
+    }
+
+    function checkWideQuotientMul(uint256 a, uint256 d, uint256 k) public view {
+        if (d == 0) return;
+        (bool ok,) = address(this).staticcall(abi.encodeCall(this.quotientMul, (a, d, k)));
+        assert(ok);
+    }
+
+    // `x / d * d <= x`, so its checked multiply cannot overflow in either order.
+    function checkRoundDownMultiple(uint256 x, uint256 d) public pure {
+        if (d == 0) return;
+        assert(x / d * d <= x);
+        assert(d * (x / d) <= x);
+    }
+
+    // Dividing first rounds down, so a fee of at most 100% cannot exceed the amount.
+    function checkDivideFirstFee(uint256 amount, uint16 bps) public pure {
+        if (bps > 10000) return;
+        assert(amount / 10000 * bps <= amount);
+    }
+
+    function checkDivideFirstFeeAboveFull(uint256 amount, uint16 bps) public pure {
+        if (bps > 10001) return;
+        assert(amount / 10000 * bps <= amount);
     }
 
     // The fee is charged on at most `gross * BPS / (BPS + feeBps)`, so its product is at most
@@ -15394,10 +15338,10 @@ contract SymbolicCappedQuotientMulTest {
         view
     {
         if (gross > LIMIT) return;
-        (bool ok,) = address(this).staticcall(
+        (bool ok, bytes memory data) = address(this).staticcall(
             abi.encodeCall(this.otherRateFee, (gross, cap, feeBps, otherBps))
         );
-        assert(ok);
+        assert(ok || data.length == 0);
     }
 
     // Twice the share can exceed the dividend.
@@ -15415,12 +15359,6 @@ contract SymbolicCappedQuotientMulTest {
             address(this).staticcall(abi.encodeCall(this.wrappingDivisorFee, (gross, cap, feeBps)));
         assert(ok || data.length == 0);
     }
-
-    // The product fits a word, but not a signed one.
-    function checkSignedFee(uint256 gross, uint256 cap, uint16 feeBps) public view {
-        (bool ok,) = address(this).staticcall(abi.encodeCall(this.signedFee, (gross, cap, feeBps)));
-        assert(ok);
-    }
 }
 "#,
     );
@@ -15428,12 +15366,15 @@ contract SymbolicCappedQuotientMulTest {
         prj.update_config(|config| config.optimizer = Some(optimized));
         let output = cmd
             .forge_fuse()
-            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicCappedQuotientMul"])
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicQuotientMul"])
             .assert_failure()
             .get_output()
             .stdout
             .clone();
         for signature in [
+            "checkBoundedQuotientMul(uint128,uint128,uint64)",
+            "checkRoundDownMultiple(uint256,uint256)",
+            "checkDivideFirstFee(uint256,uint16)",
             "checkCappedFee(uint256,uint256,uint16)",
             "checkChainedFee(uint256,uint256,uint256,uint16)",
         ] {
@@ -15448,11 +15389,12 @@ contract SymbolicCappedQuotientMulTest {
             );
         }
         for signature in [
+            "checkWideQuotientMul(uint256,uint256,uint256)",
+            "checkDivideFirstFeeAboveFull(uint256,uint16)",
             "checkFlooredFee(uint256,uint256,uint16)",
             "checkOtherRateFee(uint256,uint256,uint16,uint16)",
             "checkDoubledCapFee(uint256,uint256,uint16)",
             "checkWrappingDivisorFee(uint256,uint256,uint256)",
-            "checkSignedFee(uint256,uint256,uint16)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(

@@ -1,7 +1,7 @@
 use alloy_dyn_abi::DynSolType;
 use alloy_primitives::{
     B256, Bytes, I256, U256, keccak256,
-    map::{B256IndexSet, HashMap, IndexSet},
+    map::{B256IndexSet, HashMap, HashSet, IndexSet},
 };
 use foundry_common::Analysis;
 use foundry_compilers::ProjectPathsConfig;
@@ -16,7 +16,6 @@ use solar::{
 };
 use std::{
     cell::RefCell,
-    collections::HashSet,
     ops::ControlFlow,
     sync::{Arc, OnceLock},
 };
@@ -104,7 +103,7 @@ impl LiteralMaps {
             return None;
         }
         let mut words = B256IndexSet::default();
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::<&str>::default();
         let mut pending = vec![source];
         while let Some(source) = pending.pop() {
             if !visited.insert(source) {
@@ -1265,6 +1264,13 @@ mod tests {
         let source = "contract C { uint256 constant A = 11; uint256 constant B = 12; }";
         assert!(!process_source_literals(source).truncated);
         assert!(process_source_literals_with_max(source, 2).truncated);
+        // `11` holds seven values: the limit is reached exactly by the first literal and stops the
+        // walk at the second, and it loses nothing of a source with that literal alone.
+        assert!(process_source_literals_with_max(source, 7).truncated);
+        assert!(
+            !process_source_literals_with_max("contract C { uint256 constant A = 11; }", 7)
+                .truncated
+        );
     }
 
     // -- TEST HELPERS ---------------------------------------------------------

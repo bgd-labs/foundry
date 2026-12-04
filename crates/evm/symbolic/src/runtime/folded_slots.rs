@@ -7,19 +7,27 @@
 //! constant slot in the backend, and a read through a symbolic key only selects it with a known
 //! preimage. Before a run, the mapping roots in the storage layout of each deployed contract are
 //! hashed with every candidate key: the source literals, the addresses of the backend's accounts,
-//! and the contract's `PUSH` immediates. The nested level of a nested mapping is a product over
-//! candidate keys, so it is searched only when the run accesses a large constant slot that the
-//! contract's code pushes, or compares a mapping entry rooted at one, as `values[7][9][id]` is at
-//! the folded `values[7][9]`, with a write two levels deeper, and only the match is recorded. Its
-//! keys are the literals of the sources that the contract and the test import and the immediates,
-//! and a search that runs out of its budget leaves the run incomplete. When that search finds no
-//! match, a best-effort search over every source literal follows with a budget of its own, for slot
-//! constants written out by hand with keys from another source; when that budget runs out, the
-//! constant stays a fixed slot. A registered preimage is a real one, so this adds no unsoundness;
-//! constants that no candidate produces, such as ERC-1967 and ERC-7201 roots, stay fixed slots. The
-//! EIP-1967 proxy slots are never searched, and each contract skips its own ERC-7201 namespace
-//! members. An explicit Solidity layout base can be chosen to coincide with a folded mapping entry
-//! and must still be searched.
+//! and the contract's `PUSH` immediates. A registered preimage is a real one, so registering adds
+//! no unsoundness. The nested level of a nested mapping is a product over candidate keys, so it is
+//! searched only when the run accesses a large constant slot that the contract's code pushes, or
+//! compares a mapping entry rooted at one, as `values[7][9][id]` is at the folded `values[7][9]`,
+//! with a write two levels deeper, and only the match is recorded.
+//!
+//! The nested search first takes the scoped keys: the literals of the sources that the contract and
+//! the test import, and the immediates. When it misses or runs out of its budget, a second search
+//! takes every source literal and the immediates, in ascending order, with a budget of its own.
+//! Both budgets are per run, and the second one is shared by every constant slot of the run that
+//! the first search did not settle, mapping entry or not. A slot that both searches run out on
+//! leaves the run incomplete. A slot that the first search misses and the second one runs out on
+//! stays a fixed slot, although it may be a mapping entry keyed by literals outside the scoped
+//! keys: a write through symbolic keys is then not seen to reach it, and a property that such a
+//! write violates passes, where a single search over every literal would leave the run incomplete.
+//! This holds for slot constants written by hand and for slots the compiler folded alike, such as
+//! one keyed by constants of a library source, which are no collected literals but may be literals
+//! of another source. Constants that no candidate produces, such as ERC-1967 and ERC-7201 roots,
+//! stay fixed slots. The EIP-1967 proxy slots are never searched, and each contract skips its own
+//! ERC-7201 namespace members. An explicit Solidity layout base can be chosen to coincide with a
+//! folded mapping entry and must still be searched.
 
 use super::*;
 use foundry_common::{
@@ -34,12 +42,15 @@ use foundry_compilers::{
 use foundry_evm::fuzz::strategies::LiteralsDictionary;
 use std::borrow::Cow;
 
+/// Maximum number of hashes that each of the two nested searches, with the scoped keys and with
+/// every literal, spends per run on constant slots.
 const MAX_NESTED_MAPPING_HASHES: usize = 1 << 18;
 
-/// Maximum number of hashes spent per run on the constant roots of compared mapping chains, kept
-/// apart from [`MAX_NESTED_MAPPING_HASHES`] so that a root cannot exhaust the search of constant
-/// slots. A walk hashes every pair of candidate keys, so this covers one walk over about 1400 keys,
-/// such as those of an optimized OpenZeppelin Governor; the roots compared in a run share it.
+/// Maximum number of hashes that each of the two nested searches spends per run on the constant
+/// roots of compared mapping chains, kept apart from [`MAX_NESTED_MAPPING_HASHES`] so that a root
+/// cannot exhaust the search of constant slots. A walk hashes every pair of candidate keys, so this
+/// covers one walk over about 1400 keys, such as those of an optimized OpenZeppelin Governor; the
+/// roots compared in a run share it.
 const MAX_ROOT_MAPPING_HASHES: usize = 1 << 21;
 
 /// Maximum number of slots recorded for one in-place namespace member. The remaining slots of a
@@ -60,9 +71,9 @@ pub(crate) struct FoldedSlots {
     nested_hashes: usize,
     /// Hashes spent on compared mapping roots in this run.
     root_hashes: usize,
-    /// Hashes spent in this run by the best-effort searches over every literal, of constant slots
-    /// and of compared mapping roots. They have budgets of their own, so that they cannot starve
-    /// the search of a later slot with the scoped keys.
+    /// Hashes spent in this run by the searches over every literal, of constant slots and of
+    /// compared mapping roots. They have budgets of their own, so that they cannot starve the
+    /// search of a later slot with the scoped keys.
     wide_nested_hashes: usize,
     wide_root_hashes: usize,
     /// Whether a registered contract declares a mapping nested three levels deep, the only kind
@@ -75,8 +86,8 @@ struct FoldedContract {
     /// Candidate keys of the nested search: the literals of the sources the contract and the test
     /// import, and the contract's `PUSH` immediates.
     keys: Vec<U256>,
-    /// Whether `keys` leave out a source literal, so that the best-effort search over every
-    /// literal can find more.
+    /// Whether `keys` leave out a source literal, so that the search over every literal can find
+    /// more after a miss.
     scoped: bool,
     constants: HashSet<U256>,
     /// Fixed storage slots occupied by ERC-7201 namespace members.
@@ -90,12 +101,13 @@ impl FoldedSlots {
     /// The first level takes the literals of every collected source: `setUp` may key an entry by a
     /// literal of any source the test harness uses. A folded nested slot only has keys that the
     /// compiler saw as constants, in the sources the contract imports, and a hand-written one most
-    /// likely takes its keys from the test, so the nested search takes the literals of those two
-    /// import closures. Its cost grows with the square of the keys, and the literals of unrelated
-    /// sources must not change a verdict. A hand-written slot with keys from another source is only
-    /// found by the best-effort search over every literal, within its own budget. When the sources
-    /// are unknown or the value limit truncated the literals, the nested search takes every
-    /// literal.
+    /// likely takes its keys from the test, so the nested search first takes the literals of those
+    /// two import closures. Its cost grows with the square of the keys, and the literals of
+    /// unrelated sources must not leave a run incomplete. Entries keyed by other literals are only
+    /// found by the search over every literal, within its per-run budget that every slot the first
+    /// search did not settle shares; an entry it does not reach stays a fixed slot. When the
+    /// sources are unknown or the value limit truncated the literals, the nested search takes
+    /// every literal.
     pub(crate) fn register(
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
@@ -205,8 +217,9 @@ impl FoldedSlots {
     /// also covers a proxy that delegates to the contract. Each constant slot is searched once, so
     /// a run that never accesses such a slot pays nothing for the key product. A `mapping_root`
     /// slot, the constant root of a compared mapping chain, is only searched in variables whose
-    /// nested level holds a mapping. Returns `false` when the search with the scoped keys ran out
-    /// of budget; the best-effort search over every literal that follows a miss ends silently.
+    /// nested level holds a mapping. Returns `false` when both the search with the scoped keys and
+    /// the search over every literal that follows it ran out of budget. When the scoped search
+    /// completed without a match, the search over every literal ends silently.
     pub(crate) fn resolve_nested(
         &mut self,
         cx: &mut SymCx,
@@ -238,23 +251,33 @@ impl FoldedSlots {
                 .filter(|c| c.constants.contains(&slot) && !c.namespace_slots.contains(&slot))
         };
         let scoped = pushers().map(|contract| (contract, Cow::Borrowed(contract.keys.as_slice())));
-        let Some(found) =
-            search_nested(cx, scoped, slot, mapping_root, hashes, max_hashes, deadline)
-        else {
-            return false;
+        let first = search_nested(cx, scoped, slot, mapping_root, hashes, max_hashes, deadline);
+        let settled = match first {
+            Some(true) => true,
+            _ if *wide_hashes < max_hashes => {
+                // Keys outside the scoped ones, of a slot constant written by hand or of a slot
+                // folded from constants that no import closure holds. After a miss, only contracts
+                // whose scoped keys leave out a literal can match. After the scoped search ran out,
+                // every pushing contract is walked, and as the scoped keys are among these keys,
+                // completing the walk settles the slot.
+                let missed = first.is_some();
+                let literals = &self.literals;
+                let wide =
+                    pushers().filter(|contract| !missed || contract.scoped).map(|contract| {
+                        let mut keys = literals.clone();
+                        keys.extend(contract.constants.iter().copied());
+                        keys.sort_unstable();
+                        keys.dedup();
+                        (contract, Cow::Owned(keys))
+                    });
+                let second =
+                    search_nested(cx, wide, slot, mapping_root, wide_hashes, max_hashes, deadline);
+                missed || second.is_some()
+            }
+            _ => first.is_some(),
         };
-        if !found && *wide_hashes < max_hashes {
-            // A slot constant written out by hand may take its keys from any source. This search
-            // is best effort: when its budget runs out, the constant stays a fixed slot.
-            let literals = &self.literals;
-            let wide = pushers().filter(|contract| contract.scoped).map(|contract| {
-                let mut keys = literals.clone();
-                keys.extend(contract.constants.iter().copied());
-                keys.sort_unstable();
-                keys.dedup();
-                (contract, Cow::Owned(keys))
-            });
-            let _ = search_nested(cx, wide, slot, mapping_root, wide_hashes, max_hashes, deadline);
+        if !settled {
+            return false;
         }
         if mapping_root { &mut self.searched_roots } else { &mut self.searched }.insert(slot);
         true

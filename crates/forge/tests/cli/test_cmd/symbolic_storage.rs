@@ -1638,10 +1638,14 @@ Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
 
 // A slot constant written out by hand can take its keys from a source that neither the contract
 // nor the test imports. When the search with the keys of those two import closures misses, a
-// best-effort search over every source literal still finds the preimage, of a constant slot and
-// of a compared mapping root, so a write through symbolic keys reaches the entry. Many literals of
-// another unrelated source do not keep it from keys that sort before them, and the search of a
-// compared root walks every pair of about 1200 keys.
+// search over every source literal and the contract's immediates still finds the preimage, of a
+// constant slot and of a compared mapping root, so a write through symbolic keys reaches the entry.
+// When it is the first slot of the run that the scoped search misses, many literals of another
+// unrelated source do not keep it from keys that sort before them, and the search of a compared
+// root walks every pair of about 1200 keys. Compared roots have a budget of their own, so a walk
+// over them does not keep the search from a constant slot read later. An entry keyed by an
+// unrelated literal and the selector of `write`, which only the contract's dispatcher pushes, is
+// found as well.
 #[forgetest_init]
 fn symbolic_folded_mapping_search_tries_every_literal_after_a_miss(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_folded_mapping_search_tries_every_literal_after_a_miss");
@@ -1682,6 +1686,10 @@ contract Registry {
     // `nested[TREASURY][EPOCH]`, computed off-chain.
     bytes32 private constant HOT_ENTRY =
         0xdd91904faf7a81c723b8f07b4dbea97f8ad491661e7a9ab0cd581ef2538c0f09;
+    // `nested[TREASURY][0x5158d42a]`, computed off-chain. The inner key is the selector of
+    // `write(address,uint256)`, a `PUSH4` immediate of this contract and no source literal.
+    bytes32 private constant SELECTOR_KEYED_ENTRY =
+        0x18c5cbe8019eaf0907c47d11efe87f15c643b1f0f2d1fe7be652e6196bbcd767;
 
     function write(address who, uint256 id) external {
         nested[who][id] = 3;
@@ -1690,6 +1698,12 @@ contract Registry {
     function readHot() external view returns (uint256 value) {
         assembly {
             value := sload(HOT_ENTRY)
+        }
+    }
+
+    function readSelectorKeyed() external view returns (uint256 value) {
+        assembly {
+            value := sload(SELECTOR_KEYED_ENTRY)
         }
     }
 }
@@ -1745,6 +1759,25 @@ contract SymbolicUnrelatedKeys {
         three.set(k1, k2, id, b);
         assert(three.getHotEntry(id) == a);
     }
+
+    function checkHotEntryUntouchedAfterRootSearch(
+        uint256 k1,
+        uint256 k2,
+        uint256 id,
+        address who,
+        uint256 key
+    ) public {
+        three.setHotEntry(id, 1);
+        three.set(k1, k2, id, 2);
+        three.getHotEntry(id);
+        registry.write(who, key);
+        assert(registry.readHot() == 0);
+    }
+
+    function checkSelectorKeyedEntryUntouched(address who, uint256 id) public {
+        registry.write(who, id);
+        assert(registry.readSelectorKeyed() == 0);
+    }
 }
 "#,
     );
@@ -1753,22 +1786,132 @@ contract SymbolicUnrelatedKeys {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 2 tests for test/SymbolicUnrelatedKeys.t.sol:SymbolicUnrelatedKeys
+Ran 4 tests for test/SymbolicUnrelatedKeys.t.sol:SymbolicUnrelatedKeys
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[33682439205289985 [3.368e16], 43271280111124482 [4.327e16], [..]]] checkHotEntryKept(uint256,uint256,uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x00000000000000000000000000000000000D00D5, 388817 [3.888e5]]] checkHotEntryUntouched(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[[..], 0x00000000000000000000000000000000000D00D5, 388817 [3.888e5]]] checkHotEntryUntouchedAfterRootSearch(uint256,uint256,uint256,address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x00000000000000000000000000000000000D00D5, 1364775978 [1.364e9]]] checkSelectorKeyedEntryUntouched(address,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// When the test imports many literals, the search with the scoped keys runs out of its budget on a
+// slot constant keyed by literals of a source that neither the test nor the contract imports. The
+// search over every literal and the immediates then walks every contract that pushes the slot, so
+// it still finds an entry whose keys sort early. A slot that it cannot walk to the end either,
+// here a namespace root that is no mapping entry, leaves the run incomplete.
+#[forgetest_init]
+fn symbolic_folded_mapping_search_tries_every_literal_after_running_out(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_folded_mapping_search_tries_every_literal_after_running_out");
+
+    prj.update_config(|config| config.optimizer = Some(true));
+    let literals = (1..=600u64)
+        .map(|i| format!("        if (i == {}) return {};\n", i * 7919, i * 104729))
+        .collect::<String>();
+    prj.add_source(
+        "Literals.sol",
+        &r#"
+contract Literals {
+    function pick(uint256 i) external pure returns (uint256) {
+LITERALS        return 0;
+    }
+}
+"#
+        .replace("LITERALS", &literals),
+    );
+    prj.add_source(
+        "Deployment.sol",
+        r#"
+// Imported by nothing.
+contract Deployment {
+    address internal constant TREASURY = address(0xD00D5);
+    uint256 internal constant EPOCH = 0x5eed1;
+}
+"#,
+    );
+    prj.add_source(
+        "Registry.sol",
+        r#"
+contract Registry {
+    mapping(address => mapping(uint256 => uint256)) internal nested;
+
+    // `nested[TREASURY][EPOCH]`, computed off-chain.
+    bytes32 private constant HOT_ENTRY =
+        0xdd91904faf7a81c723b8f07b4dbea97f8ad491661e7a9ab0cd581ef2538c0f09;
+    // keccak256(abi.encode(uint256(keccak256("example.storage.Pausable")) - 1)) & ~bytes32(uint256(0xff))
+    bytes32 private constant CONFIG_SLOT =
+        0xa3e3b4ec4185921ab97fb0b63fa723611427d58b84e74934d38363487f2cd600;
+
+    function write(address who, uint256 id) external {
+        nested[who][id] = 3;
+    }
+
+    function readHot() external view returns (uint256 value) {
+        assembly {
+            value := sload(HOT_ENTRY)
+        }
+    }
+
+    function readConfig() external view returns (uint256 value) {
+        assembly {
+            value := sload(CONFIG_SLOT)
+        }
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "SymbolicScopedKeysRunOut.t.sol",
+        r#"
+import {Registry} from "../src/Registry.sol";
+import {Literals} from "../src/Literals.sol";
+
+contract SymbolicScopedKeysRunOut {
+    Registry registry;
+
+    function setUp() public {
+        registry = new Registry();
+    }
+
+    function checkConfigRead() public view {
+        registry.readConfig();
+    }
+
+    function checkHotEntryUntouched(address who, uint256 id) public {
+        registry.write(who, id);
+        assert(registry.readHot() == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicScopedKeysRunOut",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicScopedKeysRunOut.t.sol:SymbolicScopedKeysRunOut
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: folded mapping slot search incomplete] checkConfigRead() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x00000000000000000000000000000000000D00D5, 388817 [3.888e5]]] checkHotEntryUntouched(address,uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
 
-// With many literals in an unrelated source, the best-effort search over every literal runs out of
-// its budget before keys that sort after them, so only the keys of the contract's and the test's
-// import closures find these entries: a folded slot keyed in the contract's closure, with the
-// contract deployed from its artifact by a test that does not import it, and a hand-written slot
-// keyed in the test. A hand-written slot keyed only in the unrelated source is missed and stays a
-// fixed slot. This is a known limit: `checkUnrelatedKeyedEntryUntouched` is violated by
-// `who = 0xFACE0000000003, id = 0xABCDEF0000000003`, but passes. The best-effort search has a
-// budget of its own, so running it out on that slot leaves the folded slot read later in
+// With many literals in an unrelated source, the search over every literal runs out of its budget
+// before keys that sort after them, so only the keys of the contract's and the test's import
+// closures find these entries: a folded slot keyed in the contract's closure, with the contract
+// deployed from its artifact by a test that does not import it, and a hand-written slot keyed in
+// the test. A hand-written slot keyed only in the unrelated source is missed and stays a fixed
+// slot. This is a known limit: `checkUnrelatedKeyedEntryUntouched` is violated by
+// `who = 0xFACE0000000003, id = 0xABCDEF0000000003`, but passes, where one search over every
+// literal would leave the run incomplete. The search over every literal has a budget of its own,
+// so running it out on that slot leaves the folded slot read later in
 // `checkFoldedEntryAfterUnrelatedRead` to the budget of the scoped search.
 #[forgetest_init]
 fn symbolic_folded_mapping_closure_keys_outlast_every_literal_budget(prj: _, cmd: _) {

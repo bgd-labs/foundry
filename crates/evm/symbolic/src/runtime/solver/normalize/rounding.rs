@@ -209,21 +209,16 @@ impl ConstraintContext {
                 _ => None,
             };
         }
-        if self.asserts_quotient_bound(left, right, &mut intervals, &mut remaining) {
-            return match op {
-                SymCmpOp::Ule => Some(true),
-                SymCmpOp::Ugt => Some(false),
-                _ => None,
-            };
-        }
-        if self.asserts_quotient_bound(right, left, &mut intervals, &mut remaining) {
-            return match op {
-                SymCmpOp::Uge => Some(true),
-                SymCmpOp::Ult => Some(false),
-                _ => None,
-            };
-        }
-        None
+        // Guards in both directions can bound each side by the other, so only try the direction
+        // whose non-strict bound decides the operator.
+        let (small, large, value) = match op {
+            SymCmpOp::Ule => (left, right, true),
+            SymCmpOp::Ugt => (left, right, false),
+            SymCmpOp::Uge => (right, left, true),
+            SymCmpOp::Ult => (right, left, false),
+            _ => return None,
+        };
+        self.asserts_quotient_bound(small, large, &mut intervals, &mut remaining).then_some(value)
     }
 
     /// Returns whether a division shape proves `small <= large`, and whether the order is strict.
@@ -663,9 +658,9 @@ impl ConstraintContext {
     /// or with zero selected for a zero `x`, Solmate's and Solady's `x / d + (x % d != 0)`,
     /// `(x + d - 1) / d`, or `(x + e) / d` with `e < d`, as the optimizer folds a constant
     /// `d - 1`; a wrapped sum only shrinks the dividend. `x / 0` is all ones, so `d != 0`. The
-    /// bound is only non-strict, so it is tried after every other order proof in both directions,
-    /// and not inside the recursive order search, where it could end the search before a strict
-    /// proof.
+    /// bound is only non-strict, so it is tried after every other order proof, only in the
+    /// direction that decides the comparison, and not inside the recursive order search, where it
+    /// could end the search before a strict proof.
     fn asserts_quotient_bound(
         &self,
         small: &SymExpr,

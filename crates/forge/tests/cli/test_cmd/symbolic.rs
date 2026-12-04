@@ -8458,9 +8458,10 @@ contract SymbolicSqrt {
 // then bounds the debt by the collateral. A rate limit `x <= m * d` bounds the quotient `x / d` by
 // `m` for a nonzero `d`, even when the product wraps, and also `x` rounded up: OpenZeppelin's
 // `ceilDiv` in v4 and v5, Solmate's and Solady's `x / d + (x % d != 0)`, `(x + d - 1) / d`, and
-// `(x + (d - 1)) / d`, which the optimizer folds for a constant `d`. So an Aave-style vault that
-// burns `ceilDiv(assets * RAY, index)` scaled tokens lets an owner withdraw what the balance is
-// worth. A revert only prunes the path, so the vault checks call it at a low level and assert
+// `(x + (d - 1)) / d`, which the optimizer folds for a constant `d`. With guards in both
+// directions, a ceiling and a floor bound each other either way. So an Aave-style vault that burns
+// `ceilDiv(assets * RAY, index)` scaled tokens lets an owner withdraw what the balance is worth. A
+// revert only prunes the path, so the vault checks call it at a low level and assert
 // success. Conversely, Synthetix's `notifyRewardAmount` checks `rewardRate <= balance / duration`,
 // which bounds `rewardRate * duration` by the balance, but not with a larger numerator, a smaller
 // divisor, or another rate in the guard.
@@ -8670,11 +8671,47 @@ contract SymbolicScaledOrder {
         }
     }
 
+    function checkQuoteOrder(uint256 x, uint256 y, uint256 d, uint256 e) public pure {
+        require(e != 0 && d != 0 && x != 0);
+        unchecked {
+            uint256 up = (x - 1) / d + 1;
+            uint256 down = y / e;
+            require(x <= down * d);
+            require(y <= up * e);
+            assert(down <= up);
+        }
+    }
+
+    function checkQuoteOrderReversed(uint256 x, uint256 y, uint256 d, uint256 e) public pure {
+        require(e != 0 && d != 0 && x != 0);
+        unchecked {
+            uint256 up = (x - 1) / d + 1;
+            uint256 down = y / e;
+            require(x <= down * d);
+            require(y <= up * e);
+            assert(up <= down);
+        }
+    }
+
     function checkCeilStrictlyBelowScaledBound(uint256 x, uint256 m, uint256 d) public pure {
         unchecked {
             require(x <= m * d);
         }
         assert(CeilMath.ceilDivV5(x, d) < m);
+    }
+
+    // The ceiling guard alone bounds `up` by `down`, not `down` by `up`.
+    function checkQuoteOrderWithoutFloorBound(uint256 x, uint256 y, uint256 d, uint256 e)
+        public
+        pure
+    {
+        require(e != 0 && d != 0 && x != 0);
+        unchecked {
+            uint256 up = (x - 1) / d + 1;
+            uint256 down = y / e;
+            require(x <= down * d);
+            assert(down <= up);
+        }
     }
 
     // The remainder of another value does not round `x` up.
@@ -8863,6 +8900,8 @@ contract SymbolicScaledOrderVault is Test {
             "checkCeilSumWithinWrappingBound(uint256,uint256,uint256)",
             "checkBiasedCeilWithinWrappingBound(uint256,uint256,uint256)",
             "checkCeilSumWithinWadBound(uint256,uint256)",
+            "checkQuoteOrder(uint256,uint256,uint256,uint256)",
+            "checkQuoteOrderReversed(uint256,uint256,uint256,uint256)",
             "checkWithdrawAffordable(address,uint256)",
         ] {
             let result = json_test_result(&output, signature);
@@ -8880,6 +8919,7 @@ contract SymbolicScaledOrderVault is Test {
             "checkRewardRateWithSmallerDivisor(uint256,uint256,uint256)",
             "checkOtherRateWithinBalance(uint256,uint256,uint256,uint256)",
             "checkCeilStrictlyBelowScaledBound(uint256,uint256,uint256)",
+            "checkQuoteOrderWithoutFloorBound(uint256,uint256,uint256,uint256)",
             "checkModCeilOfOtherRemainder(uint256,uint256,uint256,uint256)",
             "checkCeilBoundByOtherDivisor(uint256,uint128,uint128,uint128)",
             "checkCeilWithinLargerMultiple(uint256,uint128,uint128)",

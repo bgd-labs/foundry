@@ -1485,6 +1485,37 @@ contract SymbolicBranchlessSelect {
         uint256 v = scaled(amount, price, decimals);
         assert(ternary(v < 2, v, 2) >= v);
     }
+
+    // A conditional swap applies one mask to both sides, so XOR cancels it.
+    function checkSortedPair(uint256 x, uint256 p, uint8 d) public pure {
+        uint256 a = scaled(x, p, d);
+        uint256 b = 2;
+        bool swap = a > b;
+        uint256 mask;
+        assembly {
+            mask := mul(xor(a, b), iszero(iszero(swap)))
+        }
+        uint256 lo = a ^ mask;
+        uint256 hi = b ^ mask;
+        assert((lo ^ hi) == (a ^ b));
+    }
+
+    // Masks with different conditions do not cancel: `a == 3` sets only the first.
+    function checkSwapWithMismatchedMasks(uint256 x, uint256 p, uint8 d) public pure {
+        uint256 a = scaled(x, p, d);
+        uint256 b = 2;
+        bool swap = a > b;
+        bool late = a > 3;
+        uint256 mask;
+        uint256 other;
+        assembly {
+            mask := mul(xor(a, b), iszero(iszero(swap)))
+            other := mul(xor(a, b), iszero(iszero(late)))
+        }
+        uint256 lo = a ^ mask;
+        uint256 hi = b ^ other;
+        assert((lo ^ hi) == (a ^ b));
+    }
 }
 "#,
     );
@@ -1495,18 +1526,20 @@ contract SymbolicBranchlessSelect {
             "--symbolic",
             "--json",
             "--match-test",
-            "checkMaxCoversValue|checkMinIsBounded",
+            "checkMaxCoversValue|checkMinIsBounded|checkSortedPair",
         ])
         .assert_success()
         .get_output()
         .stdout
         .clone();
 
-    // `b ^ ite(c, a ^ b, 0)` folds to `ite(c, a, b)` whatever the operand size, so these
-    // properties are decided without an SMT query.
-    for signature in
-        ["checkMaxCoversValue(uint256,uint256,uint8)", "checkMinIsBounded(uint256,uint256,uint8)"]
-    {
+    // An order comparison with an arm folds `b ^ ite(c, a ^ b, 0)` to `ite(c, a, b)` whatever the
+    // operand size, while XOR keeps the shared mask, so these are decided without an SMT query.
+    for signature in [
+        "checkMaxCoversValue(uint256,uint256,uint8)",
+        "checkMinIsBounded(uint256,uint256,uint8)",
+        "checkSortedPair(uint256,uint256,uint8)",
+    ] {
         let result = json_test_result(&output, signature);
         assert_eq!(result["symbolic"]["status"], "pass", "{signature}");
         assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0, "{signature}");
@@ -1518,15 +1551,16 @@ contract SymbolicBranchlessSelect {
         "test",
         "--symbolic",
         "--match-test",
-        "checkMaxExceedsValue|checkMinCoversValue",
+        "checkMaxExceedsValue|checkMinCoversValue|checkSwapWithMismatchedMasks",
     ]))
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 2 tests for test/SymbolicBranchlessSelect.t.sol:SymbolicBranchlessSelect
+Ran 3 tests for test/SymbolicBranchlessSelect.t.sol:SymbolicBranchlessSelect
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMaxExceedsValue(uint256,uint256,uint8) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMinCoversValue(uint256,uint256,uint8) ([METRICS])
-Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSwapWithMismatchedMasks(uint256,uint256,uint8) ([METRICS])
+Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

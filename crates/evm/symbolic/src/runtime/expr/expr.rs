@@ -1112,34 +1112,49 @@ impl SymExpr {
             return None;
         };
         if then_expr.as_const().is_some_and(|value| value.is_zero()) {
-            let selected = Self::xor_select_arm(cx, base, else_expr, conditional)?;
+            if !Self::duplicating_branchless_rewrite_fits(base, conditional) {
+                return None;
+            }
+            let selected = Self::binop(cx, SymBinOp::Xor, base.clone(), else_expr.clone());
             return Some(Self::ite(cx, condition.clone(), base.clone(), selected));
         }
         if else_expr.as_const().is_some_and(|value| value.is_zero()) {
-            let selected = Self::xor_select_arm(cx, base, then_expr, conditional)?;
+            if !Self::duplicating_branchless_rewrite_fits(base, conditional) {
+                return None;
+            }
+            let selected = Self::binop(cx, SymBinOp::Xor, base.clone(), then_expr.clone());
             return Some(Self::ite(cx, condition.clone(), selected, base.clone()));
         }
         None
     }
 
-    /// Returns `base ^ delta`, the non-`base` arm of rewriting `base ^ ite(c, delta, 0)`.
+    /// Folds a branchless select `a ^ ite(c, a ^ b, 0)` to `ite(c, b, a)` when `arm` is `a` or `b`.
     ///
-    /// A delta of `base ^ b` is a branchless select: the arm cancels to `b` and the rewrite yields
-    /// `ite(c, b, base)`, which is smaller than its input whatever the operand size, so it needs no
-    /// growth budget. Any other delta places `base` in both arms and must fit the rewrite budget.
-    fn xor_select_arm(
+    /// [`Self::xor_with_zero_ite`] leaves the select in XOR form when its operands exceed the
+    /// rewrite budget, which keeps a mask shared with other XORs visible to XOR cancellation. An
+    /// order comparison with one of the arms is decided by the ITE form instead, so the fold is
+    /// deferred to that comparison. The ITE is smaller than its input and needs no budget.
+    pub(in crate::runtime::expr) fn branchless_select_with_arm(
+        &self,
         cx: &mut SymCx,
-        base: &Self,
-        delta: &Self,
-        conditional: &Self,
+        arm: &Self,
     ) -> Option<Self> {
-        if let Some(selected) = Self::xor_with_shared_operand(base, delta) {
-            return Some(selected);
-        }
-        if !Self::duplicating_branchless_rewrite_fits(base, conditional) {
-            return None;
-        }
-        Some(Self::binop(cx, SymBinOp::Xor, base.clone(), delta.clone()))
+        let SymExprKind::BinOp(SymBinOp::Xor, left, right) = self.kind() else { return None };
+        [(left, right), (right, left)].into_iter().find_map(|(base, conditional)| {
+            let SymExprKind::Ite(condition, then_expr, else_expr) = conditional.kind() else {
+                return None;
+            };
+            let (then_expr, else_expr) =
+                if then_expr.as_const().is_some_and(|value| value.is_zero()) {
+                    (base.clone(), Self::xor_with_shared_operand(base, else_expr)?)
+                } else if else_expr.as_const().is_some_and(|value| value.is_zero()) {
+                    (Self::xor_with_shared_operand(base, then_expr)?, base.clone())
+                } else {
+                    return None;
+                };
+            (then_expr == *arm || else_expr == *arm)
+                .then(|| Self::ite(cx, condition.clone(), then_expr, else_expr))
+        })
     }
 
     /// Checks the occurrence cost of a rewrite that places one operand in both ITE arms.
@@ -2803,5 +2818,60 @@ mod tests {
         });
         assert_eq!(result, ControlFlow::Break(42));
         assert_eq!(visits, 2);
+    }
+
+    // A conditional swap `lo = a ^ mask`, `hi = b ^ mask` with `mask = ite(a > b, a ^ b, 0)`.
+    #[test]
+    fn order_comparison_folds_over_budget_branchless_select() {
+        let mut cx = SymCx::new();
+        let y = SymExpr::var(&mut cx, "y");
+        // Each level reuses the previous node twice, so `a` exceeds the rewrite budget.
+        let mut a = SymExpr::var(&mut cx, "x");
+        for _ in 0..16 {
+            let product = SymExpr::from_kind(
+                &mut cx,
+                SymExprKind::BinOp(SymBinOp::Mul, a.clone(), y.clone()),
+            );
+            a = SymExpr::from_kind(&mut cx, SymExprKind::BinOp(SymBinOp::Add, a, product));
+        }
+        let b = SymExpr::constant(&mut cx, U256::from(2));
+        let one = SymExpr::constant(&mut cx, U256::ONE);
+        let swap = SymBoolExpr::cmp(&mut cx, SymCmpOp::Ugt, a.clone(), b.clone());
+        let delta = SymExpr::binop(&mut cx, SymBinOp::Xor, a.clone(), b.clone());
+        let swap_word = SymExpr::bool_word(&mut cx, swap.clone());
+        let mask = SymExpr::binop(&mut cx, SymBinOp::Mul, delta, swap_word);
+        let lo = SymExpr::binop(&mut cx, SymBinOp::Xor, a.clone(), mask.clone());
+        let hi = SymExpr::binop(&mut cx, SymBinOp::Xor, b.clone(), mask.clone());
+
+        // Both sides keep the shared mask for XOR cancellation. The assertions avoid `Debug`, which
+        // prints `a` unfolded.
+        for (side, base) in [(&lo, &a), (&hi, &b)] {
+            let (left, right) = SymExpr::ordered_commutative_operands(base.clone(), mask.clone());
+            let unfolded =
+                SymExpr::from_kind(&mut cx, SymExprKind::BinOp(SymBinOp::Xor, left, right));
+            assert!(*side == unfolded);
+        }
+
+        // An order comparison with an arm compares the ITE form, on either side.
+        let lo_select = SymExpr::ite(&mut cx, swap.clone(), b.clone(), a.clone());
+        let hi_select = SymExpr::ite(&mut cx, swap, a.clone(), b.clone());
+        for (op, left, right, expected_left, expected_right) in [
+            (SymCmpOp::Uge, &hi, &a, &hi_select, &a),
+            (SymCmpOp::Ule, &hi, &b, &hi_select, &b),
+            (SymCmpOp::Ugt, &a, &lo, &a, &lo_select),
+            (SymCmpOp::Ult, &b, &lo, &b, &lo_select),
+        ] {
+            let folded = SymBoolExpr::cmp(&mut cx, op, left.clone(), right.clone());
+            let expected =
+                SymBoolExpr::cmp(&mut cx, op, expected_left.clone(), expected_right.clone());
+            assert!(folded == expected, "{op:?}");
+        }
+
+        // Other comparisons keep the XOR form.
+        let unrelated = SymBoolExpr::cmp(&mut cx, SymCmpOp::Ugt, hi.clone(), one.clone());
+        assert!(*unrelated.kind() == SymBoolExprKind::Cmp(SymCmpOp::Ugt, hi.clone(), one));
+        let equality = SymBoolExpr::eq(&mut cx, hi.clone(), a.clone());
+        let (left, right) = SymExpr::ordered_commutative_operands(hi, a);
+        assert!(*equality.kind() == SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right));
     }
 }

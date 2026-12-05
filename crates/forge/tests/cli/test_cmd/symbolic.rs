@@ -1477,6 +1477,15 @@ contract SymbolicBranchlessSelect {
         assert(ternary(v < 2, v, 2) <= 2);
     }
 
+    function checkMaxOfScaledPair(uint256 amount, uint256 other, uint256 price, uint8 decimals)
+        public
+        pure
+    {
+        uint256 v = scaled(amount, price, decimals);
+        uint256 w = scaled(other, price, decimals);
+        assert(ternary(v > w, v, w) >= v);
+    }
+
     function checkMaxExceedsValue(uint256 amount, uint256 price, uint8 decimals) public pure {
         uint256 v = scaled(amount, price, decimals);
         assert(ternary(v > 2, v, 2) > v);
@@ -1545,7 +1554,7 @@ contract SymbolicBranchlessSelect {
             "--symbolic",
             "--json",
             "--match-test",
-            "checkMaxCoversValue|checkMinIsBounded|checkSortedPair|checkSortedTriple",
+            "checkMaxCoversValue|checkMinIsBounded|checkMaxOfScaledPair|checkSorted",
         ])
         .assert_success()
         .get_output()
@@ -1557,6 +1566,7 @@ contract SymbolicBranchlessSelect {
     for signature in [
         "checkMaxCoversValue(uint256,uint256,uint8)",
         "checkMinIsBounded(uint256,uint256,uint8)",
+        "checkMaxOfScaledPair(uint256,uint256,uint256,uint8)",
         "checkSortedPair(uint256,uint256,uint8)",
         "checkSortedTriple(uint256,uint256,uint8)",
     ] {

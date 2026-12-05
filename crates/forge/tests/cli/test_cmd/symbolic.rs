@@ -1501,6 +1501,24 @@ contract SymbolicBranchlessSelect {
         assert((lo ^ hi) == (a ^ b));
     }
 
+    function sortPair(uint256 a, uint256 b) internal pure returns (uint256, uint256) {
+        bool swap = a > b;
+        uint256 mask;
+        assembly {
+            mask := mul(xor(a, b), iszero(iszero(swap)))
+        }
+        return (a ^ mask, b ^ mask);
+    }
+
+    // A sorting network compares a swapped value again, so its masks have different conditions.
+    function checkSortedTriple(uint256 x, uint256 p, uint8 d) public pure {
+        uint256 a = scaled(x, p, d);
+        (uint256 low, uint256 mid) = sortPair(a, 2);
+        (uint256 rest, uint256 high) = sortPair(mid, 5);
+        (low, mid) = sortPair(low, rest);
+        assert((low ^ mid ^ high) == (a ^ 2 ^ 5));
+    }
+
     // Masks with different conditions do not cancel: `a == 3` sets only the first.
     function checkSwapWithMismatchedMasks(uint256 x, uint256 p, uint8 d) public pure {
         uint256 a = scaled(x, p, d);
@@ -1527,7 +1545,7 @@ contract SymbolicBranchlessSelect {
             "--symbolic",
             "--json",
             "--match-test",
-            "checkMaxCoversValue|checkMinIsBounded|checkSortedPair",
+            "checkMaxCoversValue|checkMinIsBounded|checkSortedPair|checkSortedTriple",
         ])
         .assert_success()
         .get_output()
@@ -1535,11 +1553,12 @@ contract SymbolicBranchlessSelect {
         .clone();
 
     // An order comparison with an arm folds `b ^ ite(c, a ^ b, 0)` to `ite(c, a, b)` whatever the
-    // operand size, while XOR keeps the shared mask, so these are decided without an SMT query.
+    // operand size, while XOR keeps the shared masks, so these are decided without an SMT query.
     for signature in [
         "checkMaxCoversValue(uint256,uint256,uint8)",
         "checkMinIsBounded(uint256,uint256,uint8)",
         "checkSortedPair(uint256,uint256,uint8)",
+        "checkSortedTriple(uint256,uint256,uint8)",
     ] {
         let result = json_test_result(&output, signature);
         assert_eq!(result["symbolic"]["status"], "pass", "{signature}");

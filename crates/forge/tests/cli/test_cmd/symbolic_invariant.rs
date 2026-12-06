@@ -3415,3 +3415,139 @@ contract SymbolicShrinkDeadline is Test {
     // The stalled candidate must not replace a failure confirmed before the deadline.
     assert_ne!(failure["counterexample"]["Sequence"][1][0]["args"], "1001", "{result}");
 }
+
+// A handler pranks a sender that the invariant quantifies over. A mapping keyed by `msg.sender`
+// over storage `setUp` wrote gives a model of the free sender that need not replay, and a
+// symbolic `SELFDESTRUCT` beneficiary is not modeled, so the symbolic run runs again with the
+// sender forked over the known accounts, which finds the counterexample without a fuzz run.
+#[forgetest_init]
+fn symbolic_invariant_pranked_sender_forks_when_free_sender_fails(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_invariant_pranked_sender_forks_when_free_sender_fails");
+    prj.update_config(|config| config.invariant.runs = 0);
+
+    prj.add_test(
+        "SymbolicPrankedHandler.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Token {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+    uint256 public pulled;
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    function approve(address spender, uint256 amount) external {
+        allowance[msg.sender][spender] = amount;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external {
+        allowance[from][msg.sender] -= amount;
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+        pulled += amount;
+    }
+}
+
+contract Vault {
+    receive() external payable {}
+
+    function close() external {
+        selfdestruct(payable(msg.sender));
+    }
+}
+
+contract Spender {}
+
+contract PullHandler is Test {
+    Token token;
+    address holder;
+
+    constructor(Token token_, address holder_) {
+        token = token_;
+        holder = holder_;
+    }
+
+    function pull(address sender) external {
+        vm.prank(sender);
+        try token.transferFrom(holder, address(1), 5) {} catch {}
+    }
+}
+
+contract CloseHandler is Test {
+    Vault vault;
+
+    constructor(Vault vault_) {
+        vault = vault_;
+    }
+
+    function close(address sender) external {
+        vm.prank(sender);
+        vault.close();
+    }
+}
+
+contract SymbolicPrankedPull is Test {
+    Token token;
+    Spender spender;
+
+    function setUp() public {
+        token = new Token();
+        spender = new Spender();
+        token.mint(address(this), 100);
+        token.approve(address(spender), 50);
+        targetContract(address(new PullHandler(token, address(this))));
+    }
+
+    // Fails for `sender == address(spender)`, the only account with an allowance.
+    /// forge-config: default.symbolic.invariant_depth = 1
+    function invariant_nothingPulled() public view {
+        assert(token.pulled() == 0);
+    }
+}
+
+contract SymbolicPrankedClose is Test {
+    Vault vault;
+    Spender spender;
+
+    function setUp() public {
+        vault = new Vault();
+        spender = new Spender();
+        vm.deal(address(vault), 1 ether);
+        targetContract(address(new CloseHandler(vault)));
+    }
+
+    // Fails for `sender == address(spender)`, which receives the vault's balance.
+    /// forge-config: default.symbolic.invariant_depth = 1
+    function invariant_spenderStaysEmpty() public view {
+        assert(address(spender).balance == 0);
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--symbolic", "--match-contract", "SymbolicPrankedPull"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01)]
+	[Sequence] (original: 1, shrunk: 1)
+		sender=0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38 addr=[test/SymbolicPrankedHandler.t.sol:PullHandler]0xc7183455a4C133Ae270771860664b6B7ec320bB1 calldata=pull(address) args=[0x2e234DAe75C793f67A35089C9d99245E1C58470b]
+ invariant_nothingPulled() (runs: 1, calls: 1, reverts: 0)
+...
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["test", "--symbolic", "--match-contract", "SymbolicPrankedClose"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01)]
+	[Sequence] (original: 1, shrunk: 1)
+		sender=0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38 addr=[test/SymbolicPrankedHandler.t.sol:CloseHandler]0xF62849F9A0B5Bf2913b396098F7c7019b51A820a calldata=close(address) args=[0x2e234DAe75C793f67A35089C9d99245E1C58470b]
+ invariant_spenderStaysEmpty() (runs: 1, calls: 1, reverts: 0)
+...
+"#]]);
+}

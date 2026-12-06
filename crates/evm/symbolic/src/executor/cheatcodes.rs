@@ -994,7 +994,9 @@ impl SymbolicExecutor {
     }
 
     /// Returns the pranked caller word of the CALL or STATICCALL on top of the stack when the
-    /// call need not decide it, which it then guards for the known accounts it may name.
+    /// call need not decide it, which it then guards for the known accounts it may name. Only a
+    /// run that leaves pranked senders free keeps the word free, see
+    /// [`SymbolicExecutor::leaving_pranked_senders_free`].
     ///
     /// A call that sends no value writes only one thing to its caller's account: the nonce an
     /// isolated call increments. That increment lands on each known account the word may name
@@ -1024,7 +1026,7 @@ impl SymbolicExecutor {
         let word = state.prank.next_caller_word()?.clone();
         // A pranked origin still forks at the call, which decides a word that is also the
         // caller anyway.
-        if self.decide_pranked_senders
+        if !self.free_pranked_senders
             || state.prank.has_origin_word(&word)
             || state.constrained_word(&mut self.cx, &word).is_some()
         {
@@ -1052,7 +1054,7 @@ impl SymbolicExecutor {
             return None;
         }
         state.world.guard_symbolic_address(&word, &candidates, false);
-        self.deferred_pranked_sender = true;
+        self.left_pranked_sender_free = true;
         Some(word)
     }
 

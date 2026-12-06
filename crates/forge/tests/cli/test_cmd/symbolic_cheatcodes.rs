@@ -4210,8 +4210,8 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 
 // A callee that reads a mapping keyed by `msg.sender` over storage `setUp` wrote gives a model of
 // the free sender that need not replay, and a symbolic `SELFDESTRUCT` beneficiary is not modeled.
-// The test then runs again with the sender forked over the known accounts, which finds the
-// counterexample.
+// The test then runs again with the sender forked over the known accounts, and the result of that
+// run is the result: a counterexample, a proof, or its own incomplete reason.
 #[forgetest_init]
 fn symbolic_pranked_sender_forks_when_free_sender_fails(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_pranked_sender_forks_when_free_sender_fails");
@@ -4320,20 +4320,110 @@ contract SymbolicPrankedStorage is Test {
         vault.close();
         assert(address(spender).balance == before);
     }
+
+    // The free sender fits in three paths, but forking it over the known accounts does not, so
+    // the path limit is the result rather than the counterexample that did not replay.
+    /// forge-config: default.symbolic.max_paths = 3
+    function checkNobodyPausesInThreePaths(address sender) public {
+        checkNobodyPauses(sender);
+    }
+
+    // One constraint that does not branch limits the sender to known accounts, which the model
+    // of the free sender need not respect. Forking the sender proves the property.
+    function checkPauseIffAdminAmongKnown(address sender) public {
+        (address self, address tokenAddress, address spenderAddress) =
+            (address(this), address(token), address(spender));
+        bool known;
+        assembly {
+            known := or(or(eq(sender, self), eq(sender, tokenAddress)), eq(sender, spenderAddress))
+        }
+        vm.assume(known);
+        vm.prank(sender);
+        (bool ok,) = address(guarded).call(abi.encodeCall(Guarded.pause, ()));
+        assert(ok == (sender == address(this)));
+    }
 }
 "#,
     );
 
     assert_symbolic_witness(cmd.args(["test", "--symbolic"])).failure().stdout_eq(str![[r#"
 ...
-Ran 4 tests for test/SymbolicPrankedStorage.t.sol:SymbolicPrankedStorage
+Ran 6 tests for test/SymbolicPrankedStorage.t.sol:SymbolicPrankedStorage
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBurnNothing(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCalleeDestroysToSender(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNobodyPauses(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic path limit exceeded (3)] checkNobodyPausesInThreePaths(address) ([METRICS])
+[PASS] checkPauseIffAdminAmongKnown(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTransferFromAlwaysFails(address) ([METRICS])
-Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 1 passed; 5 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
+}
+
+// Corpus seeding forks a pranked sender at its call, so the input it finds for a fuzz test that
+// only the admin passes replays and becomes a seed next to the entries the fuzzer adds.
+#[forgetest_init]
+fn symbolic_seed_corpus_forks_pranked_sender(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_seed_corpus_forks_pranked_sender");
+
+    prj.add_test(
+        "SymbolicPrankedSeed.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Guarded {
+    mapping(address => bool) public isAdmin;
+    bool public paused;
+
+    constructor() {
+        isAdmin[msg.sender] = true;
+    }
+
+    function pause() external {
+        require(isAdmin[msg.sender], "admin");
+        paused = true;
+    }
+}
+
+contract SymbolicPrankedSeed is Test {
+    Guarded guarded;
+
+    function setUp() public {
+        guarded = new Guarded();
+    }
+
+    // Only the test contract, the admin, passes.
+    function testFuzz_adminPauses(address sender) public {
+        vm.prank(sender);
+        guarded.pause();
+    }
+}
+"#,
+    );
+
+    cmd.args([
+        "test",
+        "--symbolic-seed-corpus",
+        "--fuzz-corpus-dir",
+        "fuzz_corpus",
+        "--fuzz-seed",
+        "1",
+    ])
+    .assert_failure();
+
+    let corpus_dir = prj
+        .root()
+        .join("fuzz_corpus")
+        .join("SymbolicPrankedSeed")
+        .join("testFuzz_adminPauses")
+        .join("worker0")
+        .join("corpus");
+    let corpus = std::fs::read_dir(&corpus_dir)
+        .unwrap_or_else(|err| panic!("failed to read corpus dir {}: {err}", corpus_dir.display()))
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect::<Vec<_>>();
+    let seed = r#"[{"sender":"0x1804c8ab1f12e6bbf3894d4083f33e07309d1f38","target":"0x7fa9385be102ac3eac297483dd6233d62b3e1496","calldata":"0x2840c0ec0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496","value":"0x0"}]"#;
+    assert!(corpus.iter().any(|entry| entry == seed), "{corpus:#?}");
 }
 
 // A free address may name a precompile nothing touched yet, or an account the run learns after

@@ -21,37 +21,28 @@ impl SymbolicExecutor {
             stateless_retry_safe: true,
             folded_slots: FoldedSlots::default(),
             equivalence: None,
-            decide_pranked_senders: false,
-            deferred_pranked_sender: false,
+            free_pranked_senders: false,
+            left_pranked_sender_free: false,
         }
     }
 
-    /// Makes every call a prank applies to fork a free pranked sender over the accounts the run
-    /// knows, as a call that sends value does, instead of leaving the sender of a call that sends
-    /// no value free.
+    /// Leaves the pranked sender of a call that sends no value free instead of forking it over
+    /// the accounts the run knows, as a call that sends value does.
     ///
     /// A free sender keeps a property that holds on one path, but the solver may then pick a
     /// sender whose counterexample does not replay, for example when the callee reads a mapping
-    /// keyed by the sender over storage `setUp` wrote. Callers run again with this setting when
-    /// [`Self::deferred_pranked_sender`] reports that the run left a sender free and its result
-    /// was not usable.
-    pub const fn deciding_pranked_senders(mut self) -> Self {
-        self.decide_pranked_senders = true;
+    /// keyed by the sender over storage `setUp` wrote, and a feature that needs the sender
+    /// concrete, such as a symbolic `SELFDESTRUCT` beneficiary, stops the run. A caller that
+    /// sets this runs again without it when [`Self::left_pranked_sender_free`] reports that the
+    /// run left a sender free and its result was not usable.
+    pub const fn leaving_pranked_senders_free(mut self) -> Self {
+        self.free_pranked_senders = true;
         self
     }
 
     /// Whether the last run left a pranked sender free at a call it applies to.
-    pub const fn deferred_pranked_sender(&self) -> bool {
-        self.deferred_pranked_sender
-    }
-
-    /// Whether an incomplete result of `kind` with `stats` stopped at a feature the engine does
-    /// not model rather than at the path or solver-query budget, which a run that forks the
-    /// pranked senders would only exhaust again.
-    pub fn stopped_before_budget(&self, kind: SymbolicStopReason, stats: &SymbolicStats) -> bool {
-        kind == SymbolicStopReason::Stuck
-            && stats.paths < self.config.path_width() as usize
-            && stats.solver_queries < self.config.max_solver_queries as usize
+    pub const fn left_pranked_sender_free(&self) -> bool {
+        self.left_pranked_sender_free
     }
 
     /// Whether an equivalence check leaves out inputs that run out of gas.
@@ -68,7 +59,7 @@ impl SymbolicExecutor {
         self.deferred_incomplete = None;
         self.nested_deferred_mode = DeferredPathMode::Skip;
         self.stateless_retry_safe = true;
-        self.deferred_pranked_sender = false;
+        self.left_pranked_sender_free = false;
         self.deadline = if use_wall_clock_deadline {
             self.config
                 .timeout

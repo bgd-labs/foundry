@@ -1310,6 +1310,16 @@ enum SequenceMinimization {
     RemoveCalls,
 }
 
+/// How a symbolic search ended, see [`FunctionRunner::run_symbolic_search`].
+enum SymbolicSearchEnd {
+    /// A proof, or a counterexample that replayed.
+    Decided,
+    /// A counterexample that did not replay.
+    Rejected,
+    /// The search stopped with this reason and these counters before deciding the test.
+    Incomplete(SymbolicStopReason, SymbolicStats),
+}
+
 /// Returns the reason to show for a minimized sequence, whose values can differ from the
 /// campaign's: the minimized replay's reason when replaying the original sequence reproduced the
 /// campaign reason, otherwise the campaign reason.
@@ -2714,58 +2724,77 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             }
         }
         let symbolic_config = self.config.symbolic.clone();
-        let mut symbolic = SymbolicExecutor::new(symbolic_config.clone());
-        let result = symbolic.run(self.symbolic_run_input(
-            func,
-            self.sender,
-            false,
-            corpus_seeds.clone(),
-            None,
-        ));
-        // A pranked sender the run left free may give a counterexample that does not replay, or
-        // reach a feature that needs it concrete before the budget runs out. Forking it over the
-        // known accounts at the call, as a call that sends value does, may still find a
-        // counterexample, which then counts. A proof of that run counts only when the first run
-        // stopped at such a feature, never against a counterexample model the replay rejected.
-        let retry = match &result {
-            _ if !symbolic.deferred_pranked_sender() => None,
-            SymbolicRunResult::Counterexample { .. } => Some(false),
-            SymbolicRunResult::Incomplete { kind, stats, .. }
-                if symbolic.stopped_before_budget(*kind, stats) =>
-            {
-                Some(true)
-            }
-            _ => None,
-        };
-        let saved_result = retry.is_some().then(|| self.result.clone());
-        let mut outcome = self.symbolic_test_outcome(func, result, &symbolic_config);
-        if let (Some(accept_proof), Some(saved_result)) = (retry, saved_result)
-            && outcome.0 == TestStatus::Failure
-            && outcome.2.is_none()
-        {
-            let mut deciding =
-                SymbolicExecutor::new(symbolic_config.clone()).deciding_pranked_senders();
-            let result =
-                deciding.run(self.symbolic_run_input(func, self.sender, false, corpus_seeds, None));
-            if matches!(result, SymbolicRunResult::Counterexample { .. })
-                || (accept_proof && matches!(result, SymbolicRunResult::Safe { .. }))
-            {
-                let first_result = std::mem::replace(&mut self.result, saved_result);
-                let decided = self.symbolic_test_outcome(func, result, &symbolic_config);
-                if decided.0 == TestStatus::Success || decided.2.is_some() {
-                    outcome = decided;
-                } else {
-                    self.result = first_result;
-                }
-            }
-        }
-        let (status, reason, counterexample, symbolic_result) = outcome;
+        let (status, reason, counterexample, symbolic_result) = self.run_symbolic_search(
+            |this, symbolic| {
+                symbolic.run(this.symbolic_run_input(
+                    func,
+                    this.sender,
+                    false,
+                    corpus_seeds.clone(),
+                    None,
+                ))
+            },
+            |this, result| {
+                let incomplete = match &result {
+                    SymbolicRunResult::Incomplete { kind, stats, .. } => {
+                        Some(SymbolicSearchEnd::Incomplete(*kind, *stats))
+                    }
+                    _ => None,
+                };
+                let outcome = this.symbolic_test_outcome(func, result, &symbolic_config);
+                let end = incomplete.unwrap_or(
+                    if outcome.0 == TestStatus::Failure && outcome.2.is_none() {
+                        SymbolicSearchEnd::Rejected
+                    } else {
+                        SymbolicSearchEnd::Decided
+                    },
+                );
+                (outcome, end)
+            },
+        );
         let symbolic_result = match corpus_seed_metadata {
             Some(metadata) => symbolic_result.with_corpus_seeds(metadata),
             None => symbolic_result,
         };
         self.result.symbolic_result(status, reason, counterexample, symbolic_result);
         self.result
+    }
+
+    /// Runs a symbolic search with pranked senders left free, and runs it again with them
+    /// forked over the known accounts when the first run left one free and did not decide the
+    /// test.
+    ///
+    /// `run` searches with the executor it is given, and `finish` replays its result and says
+    /// how the search ended. A free sender keeps a proof sound, but the solver may pick a sender
+    /// whose counterexample does not replay, and a feature that needs the sender concrete stops
+    /// the run. The second run forks every pranked sender, so its result is the result: a proof,
+    /// a counterexample that replayed, or its own incomplete reason. A first run that used up the
+    /// path or solver-query budget does not run again, because forking the senders only adds
+    /// paths and queries.
+    fn run_symbolic_search<R, T>(
+        &mut self,
+        mut run: impl FnMut(&mut Self, &mut SymbolicExecutor) -> R,
+        mut finish: impl FnMut(&mut Self, R) -> (T, SymbolicSearchEnd),
+    ) -> T {
+        let mut symbolic =
+            SymbolicExecutor::new(self.config.symbolic.clone()).leaving_pranked_senders_free();
+        let result = run(self, &mut symbolic);
+        let saved_result = symbolic.left_pranked_sender_free().then(|| self.result.clone());
+        let (outcome, end) = finish(self, result);
+        let rerun = match end {
+            SymbolicSearchEnd::Decided => false,
+            SymbolicSearchEnd::Rejected => true,
+            SymbolicSearchEnd::Incomplete(kind, stats) => {
+                kind == SymbolicStopReason::Stuck
+                    && stats.paths < self.config.symbolic.path_width() as usize
+                    && stats.solver_queries < self.config.symbolic.max_solver_queries as usize
+            }
+        };
+        let Some(saved_result) = saved_result.filter(|_| rerun) else { return outcome };
+        self.result = saved_result;
+        let mut symbolic = SymbolicExecutor::new(self.config.symbolic.clone());
+        let result = run(self, &mut symbolic);
+        finish(self, result).0
     }
 
     /// Turns the result of a symbolic run of `func` into its test status, reason, and
@@ -4792,22 +4821,82 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     None,
                 )
             };
-            let mut symbolic = SymbolicExecutor::new(symbolic_config.clone());
-            match symbolic.run_invariant(SymbolicInvariantRunInput {
-                executor: ExecutorView::new(&evm.executor)
-                    .with_project(&self.cr.mcr.known_contracts, &self.cr.mcr.invariant_literals),
-                invariant_address: self.address,
-                sender: self.sender,
-                invariant: anchor,
-                after_invariant,
-                targets: symbolic_targets,
-                senders: sender_filters.targeted.clone(),
-                excluded_senders: sender_filters.excluded.clone(),
-                depth: symbolic_config.invariant_depth as usize,
-                check_interval: invariant_config.check_interval,
-                fail_on_revert: anchor_fail_on_revert,
-                ffi_enabled: self.config.ffi,
-            }) {
+            let (result, replayed) = self.run_symbolic_search(
+                |this, symbolic| {
+                    symbolic.run_invariant(SymbolicInvariantRunInput {
+                        executor: ExecutorView::new(&evm.executor).with_project(
+                            &this.cr.mcr.known_contracts,
+                            &this.cr.mcr.invariant_literals,
+                        ),
+                        invariant_address: this.address,
+                        sender: this.sender,
+                        invariant: anchor,
+                        after_invariant,
+                        targets: symbolic_targets.clone(),
+                        senders: sender_filters.targeted.clone(),
+                        excluded_senders: sender_filters.excluded.clone(),
+                        depth: symbolic_config.invariant_depth as usize,
+                        check_interval: invariant_config.check_interval,
+                        fail_on_revert: anchor_fail_on_revert,
+                        ffi_enabled: this.config.ffi,
+                    })
+                },
+                |this, result| {
+                    let SymbolicInvariantRunResult::Counterexample {
+                        kind, sequence, storage, ..
+                    } = &result
+                    else {
+                        let end = match &result {
+                            SymbolicInvariantRunResult::Incomplete { kind, stats, .. } => {
+                                SymbolicSearchEnd::Incomplete(*kind, *stats)
+                            }
+                            _ => SymbolicSearchEnd::Decided,
+                        };
+                        return ((result, None), end);
+                    };
+                    let is_handler = matches!(kind, SymbolicInvariantCounterexampleKind::Handler);
+                    let symbolic_calls = symbolic_invariant_counterexample_calls(
+                        sequence,
+                        identified_contracts,
+                        invariant_config.show_solidity,
+                    );
+                    let check = SequenceReplay {
+                        invariant_config: &symbolic_invariant_config,
+                        invariant_contract: &invariant_contract,
+                        target_invariant: anchor,
+                        assertion_failure: false,
+                        storage,
+                        campaign_failure: None,
+                        unchecked_invariants: &[],
+                        shrink_deadline: None,
+                    };
+                    let replayed = this
+                        .symbolic_sequence_failure(check, &symbolic_calls)
+                        .ok_or("symbolic invariant counterexample did not replay")
+                        .and_then(|failure| {
+                            let handler_site = match failure.failure_site {
+                                Some(CheckSequenceFailureSite::SequenceCall {
+                                    target,
+                                    selector,
+                                    fingerprint,
+                                }) if is_handler => Some((target, selector, fingerprint)),
+                                _ => None,
+                            };
+                            if is_handler && handler_site.is_none() {
+                                return Err("symbolic handler counterexample replayed at a \
+                                            non-handler failure site");
+                            }
+                            Ok((symbolic_calls, failure, handler_site))
+                        });
+                    let end = if replayed.is_ok() {
+                        SymbolicSearchEnd::Decided
+                    } else {
+                        SymbolicSearchEnd::Rejected
+                    };
+                    ((result, Some(replayed)), end)
+                },
+            );
+            match result {
                 SymbolicInvariantRunResult::Safe(stats) => {
                     self.result.record_symbolic(match unsupported_domain_reason {
                         Some(reason) => incomplete(
@@ -4829,16 +4918,11 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 }
                 SymbolicInvariantRunResult::Counterexample {
                     kind,
-                    sequence,
                     storage,
                     stats,
+                    ..
                 } => 'counterexample: {
                     let is_handler = matches!(kind, SymbolicInvariantCounterexampleKind::Handler);
-                    let symbolic_calls = symbolic_invariant_counterexample_calls(
-                        &sequence,
-                        identified_contracts,
-                        invariant_config.show_solidity,
-                    );
                     let check = SequenceReplay {
                         invariant_config: &symbolic_invariant_config,
                         invariant_contract: &invariant_contract,
@@ -4849,36 +4933,19 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                         unchecked_invariants: &[],
                         shrink_deadline: None,
                     };
-                    let replayed = self
-                        .symbolic_sequence_failure(check, &symbolic_calls)
-                        .ok_or("symbolic invariant counterexample did not replay")
-                        .and_then(|failure| {
-                            let handler_site = match failure.failure_site {
-                                Some(CheckSequenceFailureSite::SequenceCall {
-                                    target,
-                                    selector,
-                                    fingerprint,
-                                }) if is_handler => Some((target, selector, fingerprint)),
-                                _ => None,
-                            };
-                            if is_handler && handler_site.is_none() {
-                                return Err("symbolic handler counterexample replayed at a \
-                                            non-handler failure site");
+                    let (symbolic_calls, failure, handler_site) =
+                        match replayed.expect("a symbolic invariant counterexample is replayed") {
+                            Ok(replayed) => replayed,
+                            Err(reason) => {
+                                self.result.record_symbolic(incomplete(
+                                    SymbolicStopReason::Error,
+                                    reason,
+                                    stats,
+                                    SymbolicReplayMetadata::mismatch(reason.to_string()),
+                                ));
+                                break 'counterexample;
                             }
-                            Ok((failure, handler_site))
-                        });
-                    let (failure, handler_site) = match replayed {
-                        Ok(replayed) => replayed,
-                        Err(reason) => {
-                            self.result.record_symbolic(incomplete(
-                                SymbolicStopReason::Error,
-                                reason,
-                                stats,
-                                SymbolicReplayMetadata::mismatch(reason.to_string()),
-                            ));
-                            break 'counterexample;
-                        }
-                    };
+                        };
 
                     let txes = symbolic_calls
                         .iter()

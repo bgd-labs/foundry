@@ -881,3 +881,137 @@ Ran 1 test for test/PrankedSelfValueTransfer.t.sol:PrankedSelfValueTransfer
 ...
 "#]]);
 }
+
+// ---------------------------------------------------------------------------
+// Paths that leave a pure loop through its exit are merged.
+// ---------------------------------------------------------------------------
+// Each digit loop forks once per iteration count, so two of them exceed a 64-path budget. A run
+// that exceeds the budget runs once more with the loop exits merged into one path whose stack
+// selects each iteration's words by its branch conditions, while the reverting iterations stay
+// separate paths. Merging must keep the verdicts of forking: true properties pass and false ones
+// keep a replayed counterexample. A loop bound or a loop body that writes storage keeps forking.
+#[forgetest_init]
+fn loop_exit_merge(prj: _, cmd: _) {
+    skip_unless_z3!("loop_exit_merge");
+
+    prj.add_test(
+        "SymbolicLoopExits.t.sol",
+        r#"
+
+library Compact {
+    error Inexact(uint256 amount);
+
+    // The digit loop leaves through its exit or through the revert, after up to 13 iterations.
+    function pack(uint256 amount) internal pure returns (uint32) {
+        uint256 coefficient = amount;
+        uint256 scale;
+        while (coefficient >= 1 << 24) {
+            if (coefficient % 10 != 0) revert Inexact(amount);
+            coefficient /= 10;
+            ++scale;
+        }
+        return uint32(coefficient << 8 | scale);
+    }
+}
+
+contract Caps {
+    mapping(uint256 id => uint64) public packed;
+    mapping(address account => uint256) public balanceOf;
+    uint256 public divisions;
+    bool internal immutable BUGGY;
+
+    constructor(bool buggy) {
+        BUGGY = buggy;
+    }
+
+    function setCaps(uint256 id, uint64 supplyCap, uint64 borrowCap) external {
+        uint32 s = Compact.pack(supplyCap);
+        uint32 b = Compact.pack(borrowCap);
+        packed[id] = uint64(s) << 32 | b;
+        if (BUGGY && uint8(s) == 3 && uint8(b) == 5) balanceOf[msg.sender] += 1;
+    }
+
+    // Counts its divisions in storage, so the loop body is not pure.
+    function setCountedCaps(uint256 id, uint64 supplyCap, uint64 borrowCap) external {
+        packed[id] = uint64(countedPack(supplyCap)) << 32 | countedPack(borrowCap);
+    }
+
+    function countedPack(uint256 coefficient) internal returns (uint32) {
+        uint256 scale;
+        while (coefficient >= 1 << 24) {
+            if (coefficient % 10 != 0) revert();
+            coefficient /= 10;
+            ++scale;
+            ++divisions;
+        }
+        return uint32(coefficient << 8 | scale);
+    }
+}
+
+contract SymbolicLoopExits {
+    Caps internal caps = new Caps(false);
+    Caps internal buggy = new Caps(true);
+
+    function checkBalancesUnchanged(uint256 id, uint64 supplyCap, uint64 borrowCap, address who) external {
+        uint256 before = caps.balanceOf(who);
+        caps.setCaps(id, supplyCap, borrowCap);
+        assert(caps.balanceOf(who) == before);
+    }
+
+    function checkBuggyBalancesUnchanged(uint256 id, uint64 supplyCap, uint64 borrowCap, address who) external {
+        uint256 before = buggy.balanceOf(who);
+        buggy.setCaps(id, supplyCap, borrowCap);
+        assert(buggy.balanceOf(who) == before);
+    }
+
+    function checkCoefficientFits(uint256 id, uint64 supplyCap, uint64 borrowCap) external {
+        caps.setCaps(id, supplyCap, borrowCap);
+        uint64 packed = caps.packed(id);
+        assert(uint32(packed) >> 8 < 1 << 24 && uint32(packed >> 32) >> 8 < 1 << 24);
+    }
+
+    function checkScaleNeverFour(uint256 id, uint64 supplyCap, uint64 borrowCap) external {
+        caps.setCaps(id, supplyCap, borrowCap);
+        assert(uint8(caps.packed(id)) != 4);
+    }
+
+    /// forge-config: default.symbolic.loop = 16
+    function checkBoundedLoopBalancesUnchanged(uint256 id, uint64 supplyCap, uint64 borrowCap, address who)
+        external
+    {
+        uint256 before = caps.balanceOf(who);
+        caps.setCaps(id, supplyCap, borrowCap);
+        assert(caps.balanceOf(who) == before);
+    }
+
+    function checkCountedBalancesUnchanged(uint256 id, uint64 supplyCap, uint64 borrowCap, address who) external {
+        uint256 before = caps.balanceOf(who);
+        caps.setCountedCaps(id, supplyCap, borrowCap);
+        assert(caps.balanceOf(who) == before);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--symbolic-width",
+        "64",
+        "--match-contract",
+        "SymbolicLoopExits",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 6 tests for test/SymbolicLoopExits.t.sol:SymbolicLoopExits
+[PASS] checkBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic path limit exceeded] checkBoundedLoopBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBuggyBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
+[PASS] checkCoefficientFits(uint256,uint64,uint64) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic path limit exceeded] checkCountedBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkScaleNeverFour(uint256,uint64,uint64) ([METRICS])
+Suite result: FAILED. 2 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}

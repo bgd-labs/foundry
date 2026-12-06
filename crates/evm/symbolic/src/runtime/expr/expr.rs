@@ -742,6 +742,26 @@ impl SymExpr {
                     let shift = Self::constant(cx, U256::from(shift));
                     Self::binop(cx, SymBinOp::Shr, left, shift)
                 }
+                // `(a u/ c1) u/ c2 => a u/ (c1 * c2)`, or `0` when the product exceeds every word.
+                // A product numerator keeps its quotient chain, whose mul-div shape other
+                // rewrites match.
+                (
+                    SymExprKind::BinOp(SymBinOp::UDiv, value, inner_divisor),
+                    SymExprKind::Const(divisor),
+                ) if binop == SymBinOp::UDiv
+                    && let Some(inner_divisor) = inner_divisor.as_const()
+                    && !inner_divisor.is_zero()
+                    && !matches!(value.kind(), SymExprKind::BinOp(SymBinOp::Mul, ..)) =>
+                {
+                    match inner_divisor.checked_mul(*divisor) {
+                        Some(product) => {
+                            let value = value.clone();
+                            let product = Self::constant(cx, product);
+                            Self::binop(cx, SymBinOp::UDiv, value, product)
+                        }
+                        None => Self::zero(cx),
+                    }
+                }
                 _ => Self::from_kind(cx, SymExprKind::BinOp(binop, left, right)),
             },
             SymBinOp::URem | SymBinOp::SRem => match (left.kind(), right.kind()) {

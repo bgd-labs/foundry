@@ -3336,6 +3336,234 @@ Suite result: FAILED. 4 passed; 15 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// A vault redeems through a wrapper into a token, all over arbitrary storage, for a pranked caller
+// that the property quantifies over. The pranked call sends no value, so the caller stays free
+// instead of forking over every known account, and the property fits a budget that those forks
+// exceeded, while a vault that lets the wrapper skip the allowance still fails for the wrapper as
+// the caller.
+#[forgetest_init]
+fn symbolic_pranked_redeem_through_wrapper_fits_budget(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_pranked_redeem_through_wrapper_fits_budget");
+
+    prj.add_test(
+        "SymbolicPrankedRedeem.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Token {
+    mapping(address account => uint256) public balanceOf;
+    mapping(address owner => mapping(address spender => uint256)) public allowance;
+    uint256 public totalSupply;
+
+    error InsufficientBalance(address sender, uint256 balance, uint256 needed);
+    error InsufficientAllowance(address spender, uint256 allowance, uint256 needed);
+    error InvalidAddress();
+
+    function transfer(address to, uint256 value) external returns (bool) {
+        if (to == address(0)) revert InvalidAddress();
+        _update(msg.sender, to, value);
+        return true;
+    }
+
+    function _burn(address from, uint256 value) internal {
+        if (from == address(0)) revert InvalidAddress();
+        _update(from, address(0), value);
+    }
+
+    function _update(address from, address to, uint256 value) internal {
+        uint256 fromBalance = balanceOf[from];
+        if (fromBalance < value) revert InsufficientBalance(from, fromBalance, value);
+        unchecked {
+            balanceOf[from] = fromBalance - value;
+        }
+        if (to == address(0)) {
+            unchecked {
+                totalSupply -= value;
+            }
+        } else {
+            unchecked {
+                balanceOf[to] += value;
+            }
+        }
+    }
+
+    function _spendAllowance(address owner, address spender, uint256 value) internal {
+        uint256 current = allowance[owner][spender];
+        if (current != type(uint256).max) {
+            if (current < value) revert InsufficientAllowance(spender, current, value);
+            unchecked {
+                allowance[owner][spender] = current - value;
+            }
+        }
+    }
+}
+
+// Burns shares of `owner` and pays the receiver as many interest tokens.
+contract Wrapper is Token {
+    Token public immutable asset;
+
+    constructor(Token asset_) {
+        asset = asset_;
+    }
+
+    function redeem(uint256 shares, address receiver, address owner) external returns (uint256) {
+        if (msg.sender != owner) _spendAllowance(owner, msg.sender, shares);
+        _burn(owner, shares);
+        asset.transfer(receiver, shares);
+        return shares;
+    }
+}
+
+// Holds wrapper shares one-for-one with its own shares and redeems through the wrapper once
+// withdrawals open.
+contract Vault is Token {
+    Wrapper public immutable wrapper;
+    // Lets the wrapper redeem anyone's shares without an allowance.
+    bool internal immutable wrapperSkipsAllowance;
+    uint48 public unlockTime;
+
+    error RedeemExceedsMax(address owner, uint256 shares, uint256 max);
+
+    constructor(Wrapper wrapper_, bool wrapperSkipsAllowance_) {
+        wrapper = wrapper_;
+        wrapperSkipsAllowance = wrapperSkipsAllowance_;
+    }
+
+    function withdrawalsEnabled() public view returns (bool) {
+        return block.timestamp >= unlockTime;
+    }
+
+    function redeem(uint256 shares, address receiver, address owner) external returns (uint256) {
+        uint256 maxShares = withdrawalsEnabled() ? balanceOf[owner] : 0;
+        if (shares > maxShares) revert RedeemExceedsMax(owner, shares, maxShares);
+        bool skip = wrapperSkipsAllowance && msg.sender == address(wrapper);
+        if (msg.sender != owner && !skip) _spendAllowance(owner, msg.sender, shares);
+        _burn(owner, shares);
+        return wrapper.redeem(shares, receiver, address(this));
+    }
+}
+
+abstract contract RedeemChecks is Test {
+    struct Snapshot {
+        uint256 holder;
+        uint256 supply;
+        uint256 backing;
+        uint256 receiver;
+        uint256 allowance;
+        bool open;
+    }
+
+    Token asset;
+    Wrapper wrapper;
+    Vault vault;
+
+    function wrapperSkipsAllowance() internal pure virtual returns (bool);
+
+    function setUp() public {
+        asset = new Token();
+        wrapper = new Wrapper(asset);
+        vault = new Vault(wrapper, wrapperSkipsAllowance());
+        vm.setArbitraryStorage(address(asset));
+        vm.setArbitraryStorage(address(wrapper));
+        vm.setArbitraryStorage(address(vault));
+    }
+
+    function checkRedeem(
+        address caller,
+        uint256 shares,
+        address receiver,
+        address owner,
+        address holder,
+        uint32 timestamp
+    ) public {
+        vm.warp(timestamp);
+        vm.assume(caller != address(vault));
+        Snapshot memory before = snapshot(holder, receiver, owner, caller);
+
+        vm.prank(caller);
+        (bool ok, bytes memory result) = address(vault).call(abi.encodeCall(Vault.redeem, (shares, receiver, owner)));
+        vm.assume(ok);
+        uint256 assets = abi.decode(result, (uint256));
+
+        Snapshot memory actual = snapshot(holder, receiver, owner, caller);
+        assert(actual.holder == (holder == owner ? before.holder - shares : before.holder));
+        assert(actual.supply == before.supply - shares);
+        assert(actual.backing == before.backing - shares);
+        unchecked {
+            assert(actual.receiver == (receiver == address(wrapper) ? before.receiver : before.receiver + assets));
+        }
+        if (shares != 0) assert(before.open);
+        if (caller != owner && before.allowance != type(uint256).max) {
+            assert(actual.allowance == before.allowance - shares);
+        }
+    }
+
+    function snapshot(address holder, address receiver, address owner, address caller)
+        internal
+        view
+        returns (Snapshot memory)
+    {
+        return Snapshot({
+            holder: vault.balanceOf(holder),
+            supply: vault.totalSupply(),
+            backing: wrapper.balanceOf(address(vault)),
+            receiver: asset.balanceOf(receiver),
+            allowance: vault.allowance(owner, caller),
+            open: vault.withdrawalsEnabled()
+        });
+    }
+}
+
+contract SymbolicPrankedRedeem is RedeemChecks {
+    function wrapperSkipsAllowance() internal pure override returns (bool) {
+        return false;
+    }
+}
+
+// Fails: the wrapper redeems the owner's shares without spending its allowance.
+contract SymbolicPrankedRedeemBackdoor is RedeemChecks {
+    function wrapperSkipsAllowance() internal pure override returns (bool) {
+        return true;
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args([
+        "test",
+        "--symbolic",
+        "--symbolic-max-paths",
+        "512",
+        "--match-contract",
+        "SymbolicPrankedRedeem$",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicPrankedRedeem.t.sol:SymbolicPrankedRedeem
+[PASS] checkRedeem(address,uint256,address,address,address,uint32) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--symbolic-max-paths",
+        "512",
+        "--match-contract",
+        "SymbolicPrankedRedeemBackdoor",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicPrankedRedeem.t.sol:SymbolicPrankedRedeemBackdoor
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRedeem(address,uint256,address,address,address,uint32) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // A free pranked sender or origin may name a known account, so calls and code reads through it
 // must not run against an empty account.
 #[forgetest_init]

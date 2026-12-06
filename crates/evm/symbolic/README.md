@@ -414,21 +414,27 @@ budget, and joins the paths that reach the loop exit into one path. Each stack
 word of the joined path selects the word of each joined path by its branch
 conditions, and the path is constrained to the disjunction of those conditions,
 so every model of the joined path is a model of exactly one of the forked paths
-with the same stack. A region gives up when a step would add a constraint,
-create a symbol, fork, or touch memory, storage, or another account, when it
-exceeds its step or path count, or when only the solver could decide one of its
-branches; that loop then forks as usual.
+with the same stack. Within a region, a word that a step adds a constant to,
+subtracts a constant from, or divides by a constant is folded into the constant
+of its operand, `(a - c1) - c2` into `a - (c1 + c2)` and `(a / c1) / c2` into
+`a / (c1 * c2)`, or into zero when the product does not fit a word, so the words
+of a joined path do not nest once per iteration. A region gives up when a step
+would add a constraint, create a symbol, fork, or touch memory, storage, or
+another account, when it exceeds its step or path count or the total size of
+the paths its branch checks take, or when only the solver could decide one of
+its branches; that loop then forks as usual. The last bound keeps a region to
+seconds, since each check takes the whole path, which grows with every
+iteration.
 
 The second pass is skipped when `symbolic.loop` is set, during equivalence
-checks, and for invariant runs. Its result replaces the first one only when it
-proves the test or finds a counterexample; otherwise the path-limit result is
-reported. Both passes share `symbolic.max_solver_queries`, and the metrics
-count the paths and solver work of both. Counterexamples are replayed as usual. Properties over the merged values
-themselves can still be hard for the solver.
-
-Construction also folds a quotient of a quotient by constants,
-`(a / c1) / c2`, into `a / (c1 * c2)`, or into zero when the product does not
-fit a word, unless `a` is a product.
+checks, and for invariant runs. Like the search that remains after the solver
+leaves a branch undecided, it is bounded by one more `symbolic.timeout`, or by
+what is left of that timeout when the first pass already started it. Its result
+replaces the first one only when it proves the test or finds a counterexample;
+otherwise, including when it times out, the path-limit result is reported. Both
+passes share `symbolic.max_solver_queries`, and the metrics count the paths and
+solver work of both. Counterexamples are replayed as usual. Properties over the
+merged values themselves can still be hard for the solver.
 
 ## Writing Symbolic Tests
 

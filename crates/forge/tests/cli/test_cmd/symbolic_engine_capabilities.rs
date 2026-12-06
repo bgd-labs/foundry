@@ -889,7 +889,9 @@ Ran 1 test for test/PrankedSelfValueTransfer.t.sol:PrankedSelfValueTransfer
 // that exceeds the budget runs once more with the loop exits merged into one path whose stack
 // selects each iteration's words by its branch conditions, while the reverting iterations stay
 // separate paths. Merging must keep the verdicts of forking: true properties pass and false ones
-// keep a replayed counterexample. A loop bound or a loop body that writes storage keeps forking.
+// keep a replayed counterexample, also over the packed word a callee stores and over a quotient
+// whose folded divisor exceeds every word. A loop bound or a loop body that writes storage keeps
+// forking, and a loop that would iterate too often for one region forks within one more timeout.
 #[forgetest_init]
 fn loop_exit_merge(prj: _, cmd: _) {
     skip_unless_z3!("loop_exit_merge");
@@ -911,6 +913,28 @@ library Compact {
             ++scale;
         }
         return uint32(coefficient << 8 | scale);
+    }
+}
+
+// The quotient is zero after three iterations, once the divisor exceeds every word.
+library Chunks {
+    function count(uint256 x) internal pure returns (uint256 n) {
+        while (x != 0) {
+            x /= 1e30;
+            ++n;
+        }
+    }
+}
+
+library Count {
+    // Forks once per value of `v`, far more often than a region may iterate.
+    function countDown(uint256 v) internal pure returns (uint256 n) {
+        unchecked {
+            while (v != 0) {
+                --v;
+                ++n;
+            }
+        }
     }
 }
 
@@ -975,6 +999,29 @@ contract SymbolicLoopExits {
         assert(uint8(caps.packed(id)) != 4);
     }
 
+    // The packed caps of 2e10 and 3e15.
+    function checkPackedWordUnreachable(uint256 id, uint64 supplyCap, uint64 borrowCap) external {
+        caps.setCaps(id, supplyCap, borrowCap);
+        assert(caps.packed(id) != (uint64(2000000 << 8 | 4) << 32 | (3000000 << 8 | 9)));
+    }
+
+    function checkChunksAtMostThree(uint64 supplyCap, uint64 borrowCap, uint256 x) external pure {
+        Compact.pack(supplyCap);
+        Compact.pack(borrowCap);
+        assert(Chunks.count(x) <= 3);
+    }
+
+    function checkChunksNeverThree(uint64 supplyCap, uint64 borrowCap, uint256 x) external pure {
+        uint32 s = Compact.pack(supplyCap);
+        uint32 b = Compact.pack(borrowCap);
+        assert(uint8(s) != 9 || uint8(b) != 9 || Chunks.count(x) != 3);
+    }
+
+    /// forge-config: default.symbolic.timeout = 10
+    function checkCountDown(uint16 a, uint16 b) external pure {
+        assert(Count.countDown(a) == a && Count.countDown(b) == b);
+    }
+
     /// forge-config: default.symbolic.loop = 16
     function checkBoundedLoopBalancesUnchanged(uint256 id, uint64 supplyCap, uint64 borrowCap, address who)
         external
@@ -1004,14 +1051,18 @@ contract SymbolicLoopExits {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 6 tests for test/SymbolicLoopExits.t.sol:SymbolicLoopExits
+Ran 10 tests for test/SymbolicLoopExits.t.sol:SymbolicLoopExits
 [PASS] checkBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic path limit exceeded] checkBoundedLoopBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBuggyBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
+[PASS] checkChunksAtMostThree(uint64,uint64,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkChunksNeverThree(uint64,uint64,uint256) ([METRICS])
 [PASS] checkCoefficientFits(uint256,uint64,uint64) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic path limit exceeded (64)] checkCountDown(uint16,uint16) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic path limit exceeded] checkCountedBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPackedWordUnreachable(uint256,uint64,uint64) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkScaleNeverFour(uint256,uint64,uint64) ([METRICS])
-Suite result: FAILED. 2 passed; 4 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 3 passed; 7 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

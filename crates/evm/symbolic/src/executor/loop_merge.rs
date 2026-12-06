@@ -15,6 +15,11 @@ const MAX_REGION_STEPS: usize = 64 * 1024;
 /// Maximum number of paths a loop region may split into.
 const MAX_REGION_LEAVES: usize = 512;
 
+/// Maximum number of path constraints a loop region may hand to its branch checks in total. A
+/// check takes the whole path, which grows by one constraint per iteration, so the cost of a
+/// region grows with the square of its iteration count; this bound keeps it to seconds.
+const MAX_REGION_CHECKED_CONSTRAINTS: usize = 32 * 1024;
+
 /// Maximum number of abstract states scanned while looking for a loop around a JUMPI.
 const MAX_LOOP_SCAN: usize = 2048;
 
@@ -27,7 +32,9 @@ pub(crate) struct LoopMerge {
     candidate_seen: bool,
     /// The pure loop of each JUMPI and taken destination in a code, if any.
     loops: HashMap<(SymBytes, usize, usize), Option<Arc<PureLoop>>>,
-    /// The JUMPIs in a code whose region was given up.
+    /// The JUMPIs in a code whose region was given up. A site stays here for the rest of the run
+    /// even when its region failed only in one context, such as a nearly used path budget, so
+    /// its loop then forks as without merging.
     failed: HashSet<(SymBytes, usize)>,
 }
 
@@ -59,6 +66,8 @@ struct Region {
     depth_limit: usize,
     steps: usize,
     leaves: usize,
+    /// The path constraints handed to branch checks so far.
+    checked_constraints: usize,
     /// The paths that left the loop elsewhere than through the exit.
     escapes: Vec<PathState>,
 }
@@ -96,11 +105,24 @@ impl SymbolicExecutor {
         }
 
         debug!(completed_paths, "retrying with merged loop exits");
+        // Like the search that remains after a solver unknown, the second pass takes one more
+        // timeout, or what is left of the one the first pass started.
+        let deadline = self.deadline;
+        if deadline.is_none() {
+            self.deadline = self
+                .config
+                .timeout
+                .filter(|seconds| *seconds > 0)
+                .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()));
+            self.solver.set_deadline(self.deadline);
+        }
         self.deferred_incomplete = None;
         self.loop_merge.enabled = true;
         let mut merged_paths = 0;
         let merged = self.run_inner(input, None, &mut merged_paths);
         self.loop_merge.enabled = false;
+        self.deadline = deadline;
+        self.solver.set_deadline(deadline);
         let mut result = match merged {
             Ok(result) if !matches!(result, SymbolicRunResult::Incomplete { .. }) => result,
             _ => {
@@ -154,6 +176,7 @@ impl SymbolicExecutor {
             depth_limit: self.config.execution_depth() as usize,
             steps: 0,
             leaves: 0,
+            checked_constraints: 0,
             escapes: Vec::new(),
         };
         let joined = match self.explore_region_fork(
@@ -167,7 +190,13 @@ impl SymbolicExecutor {
             Some(Some(joined)) if joined.leaves >= 2 => joined,
             // A region that joins fewer than two paths saves nothing, so its loop keeps forking.
             _ => {
-                trace!(pc = branch_pc, steps = region.steps, "gave up loop region");
+                trace!(
+                    pc = branch_pc,
+                    steps = region.steps,
+                    leaves = region.leaves,
+                    checked_constraints = region.checked_constraints,
+                    "gave up loop region"
+                );
                 self.loop_merge.failed.insert(site);
                 return false;
             }
@@ -178,6 +207,7 @@ impl SymbolicExecutor {
             joined = joined.leaves,
             escapes = region.escapes.len(),
             steps = region.steps,
+            checked_constraints = region.checked_constraints,
             "merged loop exit"
         );
         state.stack = joined.stack;
@@ -378,12 +408,12 @@ impl SymbolicExecutor {
         fallthrough_state.constraints.push(not_taken.clone());
         fallthrough_state.set_corpus_seed_models(not_taken_seed_models);
 
-        let taken_joined = if self.region_path_is_feasible(&taken_state)? {
+        let taken_joined = if self.region_path_is_feasible(&taken_state, region)? {
             self.explore_region(executor, code, taken_state, region)?
         } else {
             None
         };
-        let fallthrough_joined = if self.region_path_is_feasible(&fallthrough_state)? {
+        let fallthrough_joined = if self.region_path_is_feasible(&fallthrough_state, region)? {
             self.explore_region(executor, code, fallthrough_state, region)?
         } else {
             None
@@ -501,12 +531,22 @@ impl SymbolicExecutor {
                         && state.next_symbol == region.next_symbol => {}
                 _ => return None,
             }
+            // A word that each iteration steps or divides by a constant would otherwise nest
+            // once per iteration, and every later branch check of the region walks it.
+            if matches!(op, opcode::ADD | opcode::SUB | opcode::DIV) {
+                let word = state.stack.pop().ok()?;
+                state.stack.push(word.fold_constant_operands(&mut self.cx)).ok()?;
+            }
         }
     }
 
     /// Returns whether the constraints of a region path are satisfiable, or `None` when only the
-    /// solver could tell.
-    fn region_path_is_feasible(&mut self, state: &PathState) -> Option<bool> {
+    /// solver could tell or the region used up its check budget.
+    fn region_path_is_feasible(&mut self, state: &PathState, region: &mut Region) -> Option<bool> {
+        region.checked_constraints += state.constraints.len();
+        if region.checked_constraints > MAX_REGION_CHECKED_CONSTRAINTS {
+            return None;
+        }
         let replayable_storage = state.world.replay_storage_symbols();
         match self.solver.branch_feasibility_with_replayable_storage(
             &mut self.cx,
